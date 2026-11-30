@@ -2005,7 +2005,7 @@ impl App {
                                         }
                                     });
                             });
-                            settings_hint(ui,"只改变岛仔顶栏与世界时钟显示的时间，不改系统时区；日历、待办和喝水记录仍按系统时间。");
+                            settings_hint(ui,"收起时药丸里的日期与时间、展开后顶栏、世界时钟页都按这里显示，不改系统时区；日历、待办和喝水记录仍按系统时间。");
                             ui.separator();
                             setting_row(ui,"互联网对时","每 30 分钟用标准时间校准走时偏差",&mut self.settings.time_sync);
                             settings_control_row_right(ui,"标准时间",|ui|{

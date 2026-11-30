@@ -7,6 +7,22 @@ pub(crate) fn preview_layout(order:&[usize],quotas:usize,performance_width:f32)-
 }
 
 impl crate::app::App {
+    /// 常驻预览里的「现在」：跟随设置里的显示时区（含对时校正），没设时区就回退系统时间。
+    /// 预览和岛上的药丸要显示同一套日期与时间，否则跨时区时会差一天。
+    fn resident_preview_now(&self)->(String,chrono::NaiveDate) {
+        let offset=self.settings.time_offset_ms;
+        let (clock,today)=crate::timezone::zoned(&self.settings.time_zone,offset).map_or_else(
+            ||{
+                let now=chrono::Local::now();
+                (now.format("%H:%M:%S").to_string(),now.format("%Y-%m-%d").to_string())
+            },
+            |(clock,today,_)|(clock,today),
+        );
+        let date=chrono::NaiveDate::parse_from_str(&today,"%Y-%m-%d")
+            .unwrap_or_else(|_|chrono::Local::now().date_naive());
+        (clock,date)
+    }
+
     pub(crate) fn resident_order_settings(&mut self,ui:&mut egui::Ui){
         let default=if self.settings.show_battery {DEFAULT_ORDER.to_vec()}else{vec![QUOTA,PET,CLOCK,WEATHER,BATTERY,MUSIC,FOCUS,PERFORMANCE]};
         let mut order=if valid_order(&self.settings.resident_order){self.settings.resident_order.clone()}else{default.clone()};
@@ -23,10 +39,11 @@ impl crate::app::App {
         let performance_width=if performance_enabled {self.settings.performance_bar.width(self.settings.performance_metrics)}else{20.0};
         let mut layout=preview_layout(&order,count,performance_width);
         for (position,extra) in self.quota_balance_layout(ui.ctx()){layout.balance_tail(position,extra);}
-        let now=chrono::Local::now();
-        let clock_text=self.settings.clock_text(&now.format("%H:%M:%S").to_string());
+        // 预览要和岛上一致：设了「显示时区」就用那个时区的日期与时钟，否则预览会跟实际差一天。
+        let (now_clock,now_date)=self.resident_preview_now();
+        let clock_text=self.settings.clock_text(&now_clock);
         let clock=self.settings.show_clock.then_some(clock_text.as_str());
-        let day=ResidentDay::new(self.settings.resident_date,now.date_naive());
+        let day=ResidentDay::new(self.settings.resident_date,now_date);
         if let Some(day)=&day {
             layout.set_clock_width(day.group_width(ui.ctx(),clock));
         }else{

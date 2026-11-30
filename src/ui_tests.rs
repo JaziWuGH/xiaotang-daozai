@@ -1434,6 +1434,7 @@ struct H {
     hovered_files:Vec<egui::HoveredFile>,
     dropped_files:Vec<egui::DroppedFile>,
     display_clock:String,
+    display_today:String,
     display_date:String,
     display_label:String,
     cities:Vec<crate::timezone::CityTime>,
@@ -1456,7 +1457,7 @@ impl H {
         let mut app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
         // 既有布局断言以「时间常驻关闭」为基线；新功能的测试会显式打开。
         app.settings.time_resident=false;
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![],display_clock:"09:41:00".into(),display_date:"10月28日 周三".into(),display_label:String::new(),cities:vec![],main_utc_minutes:0 }
+        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![],display_clock:"09:41:00".into(),display_today:"2026-10-28".into(),display_date:"10月28日 周三".into(),display_label:String::new(),cities:vec![],main_utc_minutes:0 }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.t += 1.0 / 60.0;
@@ -1475,7 +1476,7 @@ impl H {
             today: "2026-10-28".into(),
             date: "10月28日 周三".into(),
             display_clock: self.display_clock.clone(),
-            display_today: "2026-10-28".into(),
+            display_today: self.display_today.clone(),
             display_date: self.display_date.clone(),
             display_label: self.display_label.clone(),
             cities: self.cities.clone(),
@@ -10877,6 +10878,24 @@ fn time_settings_persist_and_reject_unknown_zone() {
     assert!(eight.visible_pages[10],"新增的无线设备页默认开启");
     assert!(eight.visible_pages[11],"新增的世界时钟页默认开启");
     assert!(eight.visible_pages[0]);
+}
+
+#[test]
+fn resident_pill_date_and_clock_follow_the_displayed_zone(){
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.show_clock=true;
+    h.app.settings.resident_date=crate::model::ResidentDate::Gregorian;
+    // 系统时间还停在 10月28日 09:41，设置里的显示时区已经是 10月29日 21:57。
+    h.display_clock="21:57:00".into();
+    h.display_today="2026-10-29".into();
+    h.display_date="10月29日 周四".into();
+    h.cursor=None;
+    for _ in 0..60 {h.frame(vec![]);}
+    let text=|needle:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==needle));
+    assert!(text("21:57"),"收起态药丸要用显示时区的时钟，而不是系统时间");
+    assert!(text("10月29日"),"收起态药丸的日期也要跟着显示时区走，否则会差一天");
+    assert!(!text("10月28日") && !text("09:41"),"不应再出现系统日期与系统时间");
 }
 
 #[test]

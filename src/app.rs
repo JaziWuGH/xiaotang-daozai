@@ -2605,12 +2605,14 @@ impl App {
         if performance_bar {layout.add_performance(self.settings.performance_bar.width(self.settings.performance_metrics));}
         layout.reorder(&self.settings.resident_order);
         for (position,extra) in self.quota_balance_layout(&ctx){layout.balance_tail(position,extra);}
+        // 药丸里的日期跟时钟一起走「显示时区」：跨时区时不该出现「昨天的日期 + 今天的钟」。
+        let resident_today=if env.display_today.is_empty() {&env.today} else {&env.display_today};
         let resident_day=if self.settings.resident_date==model::ResidentDate::Off {None}else{
-            chrono::NaiveDate::parse_from_str(&env.today,"%Y-%m-%d").ok()
+            chrono::NaiveDate::parse_from_str(resident_today,"%Y-%m-%d").ok()
                 .and_then(|today|ResidentDay::new(self.settings.resident_date,today))
         };
         if let Some(day)=resident_day.as_ref() {
-            let clock=self.settings.show_clock.then(||self.settings.clock_text(&env.clock));
+            let clock=self.settings.show_clock.then(||self.settings.clock_text(env.shown_clock()));
             layout.set_clock_width(day.group_width(&ctx,clock.as_deref()));
         }else {
             if self.settings.clock_period!=0 {layout.widen_clock(40.0);}
