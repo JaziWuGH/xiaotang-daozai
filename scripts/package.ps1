@@ -1,4 +1,4 @@
-﻿param([switch]$SkipBuild, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory, [string]$VersionLabel)
+﻿param([switch]$SkipBuild, [string]$Executable, [string]$NsisCompiler, [string]$OutputDirectory, [string]$VersionLabel, [string]$HaloExecutable)
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 Push-Location $projectRoot
@@ -18,32 +18,45 @@ try {
     $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static', "--remap-path-prefix=$cargoHome=cargo", "--remap-path-prefix=$projectRoot=daozai", '-C', 'link-arg=/PDBALTPATH:%_PDB%') -join [char]0x1f
     if ($env:CARGO_TARGET_DIR) { $env:CARGO_ENCODED_RUSTFLAGS += [string][char]0x1f + "--remap-path-prefix=$targetDirectory=target" }
     if (-not $SkipBuild) {
-        $env:CARGO_BUILD_JOBS = '1'
+        if (-not $env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS = '2' }
         # QuickJS 的 C 断言使用宽字符源文件名，MSVC 要单独去掉构建目录前缀。
         $originalCL = $env:CL
         $originalTestBuild = $env:DAOZAI_TEST_BUILD
+        $originalBundledHalo = $env:DAOZAI_BUNDLED_HALO
         try {
             Remove-Item Env:DAOZAI_TEST_BUILD -ErrorAction SilentlyContinue
+            if (!$HaloExecutable) {
+                $haloOutput = Join-Path $targetDirectory 'halo-battery'
+                & (Join-Path $projectRoot 'vendor/halo-battery/build.ps1') -OutputDirectory $haloOutput | Out-Host
+                if ($LASTEXITCODE -ne 0) { throw '无线电量组件构建失败' }
+                $HaloExecutable = Join-Path $haloOutput 'dist/daozai-halo.exe'
+            }
+            $env:DAOZAI_BUNDLED_HALO = (Get-Item -LiteralPath $HaloExecutable).FullName
             $trimFlags = $privatePaths | ForEach-Object { '"/d1trimfile:' + $_ + '"' }
             $env:CL = (@($originalCL) + $trimFlags) -join ' '
-            cargo +stable-x86_64-pc-windows-msvc build --locked --release --features sdk-js,sdk-material --bin daozai --target x86_64-pc-windows-msvc
+            cargo +stable-x86_64-pc-windows-msvc build --locked --release --features sdk-js,sdk-material --bin daozai --bin daozai-codex-adapter --target x86_64-pc-windows-msvc
             if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
         } finally {
             $env:CL = $originalCL
             $env:DAOZAI_TEST_BUILD = $originalTestBuild
+            $env:DAOZAI_BUNDLED_HALO = $originalBundledHalo
         }
     }
     if (-not $Executable) {
         $Executable = Join-Path $targetDirectory 'x86_64-pc-windows-msvc\release\daozai.exe'
     }
     $binary = Get-Item -LiteralPath $Executable
-    & (Join-Path $PSScriptRoot 'check-runtime.ps1') -Executable $binary.FullName
-    if ($binary.VersionInfo.FileVersion -ne $version -and $binary.VersionInfo.FileVersion -ne "$version.0") { throw 'Executable version mismatch' }
-    $bytes = [IO.File]::ReadAllBytes($binary.FullName)
-    foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
-        $content = $encoding.GetString($bytes).Replace('/', '\')
-        foreach ($private in $forbiddenPaths) {
-            if ($content.IndexOf($private.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "发布程序包含本机构建路径（$($encoding.WebName)）：$private" }
+    # 本体和 Codex 适配器都要过运行库检查、版本检查和路径脱敏检查。
+    $adapter = Get-Item -LiteralPath (Join-Path $targetDirectory 'x86_64-pc-windows-msvc\release\daozai-codex-adapter.exe')
+    foreach ($program in @($binary, $adapter)) {
+        & (Join-Path $PSScriptRoot 'check-runtime.ps1') -Executable $program.FullName
+        if ($program.VersionInfo.FileVersion -ne $version -and $program.VersionInfo.FileVersion -ne "$version.0") { throw "$($program.Name) 的版本不匹配" }
+        $bytes = [IO.File]::ReadAllBytes($program.FullName)
+        foreach ($encoding in @([Text.Encoding]::UTF8, [Text.Encoding]::Unicode)) {
+            $content = $encoding.GetString($bytes).Replace('/', '\')
+            foreach ($private in $forbiddenPaths) {
+                if ($content.IndexOf($private.Replace('/', '\'), [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$($program.Name) 包含本机构建路径（$($encoding.WebName)）：$private" }
+            }
         }
     }
     if (-not $NsisCompiler) {
@@ -62,6 +75,7 @@ try {
     if (Test-Path -LiteralPath $stagingDirectory) { throw 'Package directory already exists' }
     New-Item -ItemType Directory -Path $stagingDirectory -Force | Out-Null
     Copy-Item -LiteralPath $binary.FullName -Destination (Join-Path $stagingDirectory 'daozai.exe')
+    Copy-Item -LiteralPath $adapter.FullName -Destination $stagingDirectory
     # ZIP 保留给免安装使用和应用内更新；普通用户只需下载安装 EXE。
     @('LICENSE','THIRD_PARTY_NOTICES.txt') | ForEach-Object {
         Copy-Item -LiteralPath (Join-Path $projectRoot $_) -Destination $stagingDirectory -Recurse

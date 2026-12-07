@@ -41,6 +41,7 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "card", runtime: "js", role: Role::Output(Surface::TasksCard) },
     Capability { name: "calendar.marker", runtime: "js", role: Role::Output(Surface::CalendarMarker) },
     Capability { name: "quota.source", runtime: "js", role: Role::Output(Surface::Quota) },
+    Capability { name: "quota.read", runtime: "js", role: Role::Helper },
     Capability { name: "status.page", runtime: "js", role: Role::Output(Surface::StatusPage) },
     Capability { name: "status.canvas", runtime: "js", role: Role::CanvasOutput },
     Capability { name: "island.pinned", runtime: "js", role: Role::Output(Surface::IslandPinned) },
@@ -48,8 +49,15 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "timer", runtime: "js", role: Role::Helper },
     Capability { name: "storage", runtime: "js", role: Role::Helper },
     Capability { name: "action", runtime: "js", role: Role::Helper },
+    Capability { name: "apps.launch", runtime: "js", role: Role::Helper },
+    Capability { name: "browser.open", runtime: "js", role: Role::Helper },
     Capability { name: "event", runtime: "js", role: Role::Helper },
     Capability { name: "notice", runtime: "js", role: Role::Helper },
+    Capability { name: "file.drop", runtime: "js", role: Role::Helper },
+    Capability { name: "navigation.goto", runtime: "js", role: Role::Helper },
+    Capability { name: "selection.read", runtime: "js", role: Role::Helper },
+    Capability { name: "codex.tasks", runtime: "js", role: Role::Helper },
+    Capability { name: "input.state", runtime: "js", role: Role::Helper },
     Capability {
         name: "appearance.material",
         runtime: "material",
@@ -58,12 +66,15 @@ pub(super) const CAPABILITIES: &[Capability] = &[
     Capability { name: "appearance.skin", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
     Capability { name: "appearance.icon", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
     Capability { name: "appearance.pet", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
+    Capability { name: "appearance.pet-body", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
     Capability { name: "appearance.font", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
+    Capability { name: "appearance.lyrics", runtime: "assets", role: Role::Exclusive { owner: "appearance" } },
     Capability {
         name: "navigation.shortcuts",
         runtime: "assets",
         role: Role::Exclusive { owner: "pages" },
     },
+    Capability { name: "mail.view", runtime: "assets", role: Role::Exclusive { owner: "mail" } },
     Capability {
         name: "wireless.receivers",
         runtime: "assets",
@@ -77,6 +88,7 @@ pub(super) const SCRIPT_OWNERS: &[(&str, &[Surface])] = &[
     ("calendar", &[Surface::CalendarMarker]),
     ("quota", &[Surface::Quota]),
     ("status", &[Surface::StatusPage]),
+    ("pages", &[Surface::IslandPinned]),
 ];
 
 pub(super) fn find(name: &str) -> Option<&'static Capability> {
@@ -128,6 +140,15 @@ pub(super) fn check(runtime: &str, owner: &str, names: &[String]) -> Result<Vec<
     if seen.contains("action") && !seen.contains("status.page") {
         return Err("按钮和表单需要同时声明 status.page".into());
     }
+    if seen.contains("browser.open") && !seen.contains("action") {
+        return Err("打开浏览器链接需要同时声明 action".into());
+    }
+    if seen.contains("quota.read") && owner != "status" {
+        return Err("AI 额度只读权限仅适用于独立状态页".into());
+    }
+    if seen.contains("apps.launch") && (!cfg!(windows) || owner != "status" || !seen.contains("action")) {
+        return Err("本机应用启动需要 Windows 独立状态页和 action 能力".into());
+    }
     if seen.contains("status.canvas") && !seen.contains("status.page") {
         return Err("自绘画布需要同时声明 status.page".into());
     }
@@ -140,13 +161,18 @@ pub(super) fn check(runtime: &str, owner: &str, names: &[String]) -> Result<Vec<
     if runtime != "js" {
         return Err(format!("{runtime} 插件需要声明对应的专属能力"));
     }
+    if owner == "pages" && names.iter().any(|name| !matches!(name.as_str(),
+        "island.pinned" | "settings" | "input.state" | "timer" | "storage")) {
+        return Err("页面管理的脚本插件只支持常驻输出、设置、输入状态、定时和存储".into());
+    }
     let Some((_, home)) = SCRIPT_OWNERS.iter().find(|(key, _)| *key == owner) else {
-        return Err(format!("脚本插件的归属须为 tasks、calendar、quota 或 status，当前为 {owner}"));
+        return Err(format!("脚本插件的归属须为 tasks、calendar、quota、pages 或 status，当前为 {owner}"));
     };
     if !home.iter().any(|surface| surfaces.contains(surface)) {
         return Err(match owner {
             "quota" => "AI 额度归属的插件需要声明 quota.source".into(),
             "status" => "状态页归属的插件需要声明 status.page".into(),
+            "pages" => "页面管理归属的脚本插件需要声明 island.pinned".into(),
             "calendar" => "日程归属的插件需要声明 card 或 calendar.marker".into(),
             _ => "待办归属的插件需要声明 card".into(),
         });

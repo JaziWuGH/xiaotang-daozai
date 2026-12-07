@@ -1,7 +1,8 @@
 use super::*;
 
 fn endpoint(id:&str,address:&str,container:Option<&str>)->Endpoint {
-    Endpoint {id:id.into(),address:normalize_address(address),container:container.map(str::to_owned),name:"同名耳机".into(),kind:DeviceKind::Earbuds,ble:false}
+    Endpoint {id:id.into(),address:normalize_address(address),container:container.map(str::to_owned),name:"同名耳机".into(),kind:DeviceKind::Earbuds,ble:false,
+        #[cfg(windows)] airpods_model:None, #[cfg(windows)] paired_address_type:None}
 }
 fn sample(key:&str,session:u64,source:BatterySource,percent:u8,at:Instant)->Sample {
     Sample {key:key.into(),session,reading:BatteryReading::new(percent,source,at,None)}
@@ -32,8 +33,44 @@ fn no_identity_and_partial_mac_must_not_collapse_devices(){
 }
 
 #[test]
+fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let mut phones = [
+        endpoint("xiaomi-classic", "AABBCCDDEE01", None),
+        endpoint("xiaomi-ble", "AABBCCDDEE02", None),
+        endpoint("xiaomi-history", "AABBCCDDEE03", None),
+    ];
+    for device in &mut phones {
+        device.name = "Xiaomi 15".into();
+        device.kind = super::super::device_kind(&device.name, false, None);
+    }
+    let mut phone = endpoint("system-phone", "AABBCCDDEE04", Some("phone"));
+    phone.kind = DeviceKind::Phone;
+    let mut alias = endpoint("unnamed-service", "AABBCCDDEE05", Some("phone"));
+    alias.kind = DeviceKind::Other;
+    let mut mouse = endpoint("mouse", "AABBCCDDEE06", None);
+    mouse.kind = DeviceKind::Mouse;
+    let mut unknown = endpoint("unknown", "AABBCCDDEE07", None);
+    unknown.kind = DeviceKind::Other;
+
+    let mut endpoints = Vec::from(phones);
+    endpoints.extend([phone, alias.clone(), mouse.clone(), unknown.clone()]);
+    state.discover(endpoints, now);
+    assert_eq!(state.devices(now).iter().map(|d| d.kind).collect::<Vec<_>>(), [DeviceKind::Mouse, DeviceKind::Other]);
+    assert_eq!(state.targets().len(), 2);
+
+    let later = now + Duration::from_secs(1);
+    state.discover(vec![alias, mouse, unknown], later);
+    assert_eq!(state.devices(later).len(), 2, "手机断开后的历史和同一手机的未知端点仍不显示");
+    assert_eq!(state.targets().len(), 2);
+}
+
+#[test]
 fn fresh_gatt_wins_cached_pnp_and_zero_is_valid(){
-    let now=Instant::now();let mut state=State::default();state.discover(vec![endpoint("ble","AABBCCDDEE01",None)],now);
+    let now=Instant::now();let mut state=State::default();
+    let mut ble=endpoint("ble","AABBCCDDEE01",None);ble.ble=true;
+    state.discover(vec![ble],now);
     let t=state.targets().remove(0);
     state.ingest(sample(&t.key,t.session,BatterySource::Gatt,0,now));
     state.ingest(sample(&t.key,t.session,BatterySource::Windows,90,now+Duration::from_secs(1)));
@@ -46,8 +83,31 @@ fn fresh_gatt_wins_cached_pnp_and_zero_is_valid(){
 }
 
 #[test]
+fn release_feedback_classic_battery_ignores_old_and_late_ble_samples() {
+    let now = Instant::now();
+    let classic = endpoint("classic", "AABBCCDDEE01", None);
+    let mut ble = endpoint("ble", "AABBCCDDEE01", None);
+    ble.ble = true;
+    let mut state = State::default();
+    state.discover(vec![classic.clone(), ble], now);
+    let target = state.targets().remove(0);
+    state.ingest(sample(&target.key, target.session, BatterySource::Gatt, 100, now));
+    state.ingest(sample(&target.key, target.session, BatterySource::Windows, 90, now));
+    assert_eq!(state.devices(now)[0].battery, Some(100));
+
+    let later = now + Duration::from_secs(5);
+    state.discover(vec![classic], later);
+    assert_eq!(state.devices(later)[0].battery, Some(90));
+    let late_sample = later + Duration::from_secs(1);
+    state.ingest(sample(&target.key, target.session, BatterySource::Gatt, 100, late_sample));
+    assert_eq!(state.devices(late_sample)[0].battery, Some(90));
+}
+
+#[test]
 fn late_samples_cannot_overwrite_newer_samples_or_reconnected_devices(){
-    let now=Instant::now();let mut state=State::default();let endpoints=vec![endpoint("ble","AABBCCDDEE01",None)];
+    let now=Instant::now();let mut state=State::default();
+    let mut ble=endpoint("ble","AABBCCDDEE01",None);ble.ble=true;
+    let endpoints=vec![ble];
     state.discover(endpoints.clone(),now);let old=state.targets().remove(0);
     state.ingest(sample(&old.key,old.session,BatterySource::Gatt,70,now+Duration::from_secs(2)));
     state.ingest(sample(&old.key,old.session,BatterySource::Gatt,80,now));

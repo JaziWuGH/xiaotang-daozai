@@ -1,8 +1,25 @@
 //! 本地开发包的安装、状态及卡片执行。每次操作原子保存一个插件的快照。
 #[path = "plugin_interactions.rs"]
 mod interactions;
+#[cfg(windows)]
+#[path = "device_use.rs"]
+mod device_use;
+#[cfg(windows)]
+#[path = "plugin_file_drop.rs"]
+pub(crate) mod plugin_file_drop;
+#[path = "plugin_keyboard.rs"]
+pub(crate) mod plugin_keyboard;
+#[cfg(windows)]
+#[path = "plugin_selection.rs"]
+mod plugin_selection;
+#[path = "plugin_quota_read.rs"]
+mod plugin_quota_read;
+#[path = "plugin_apps.rs"]
+mod plugin_apps;
 #[path = "appearance_assets.rs"]
 pub(crate) mod appearance_assets;
+#[path = "pet_body.rs"]
+pub(crate) mod pet_body;
 #[path = "canvas_images.rs"]
 mod canvas_images;
 #[path = "capabilities.rs"]
@@ -16,7 +33,8 @@ mod navigation_icon;
 pub(crate) use navigation_icon::NavigationIcon;
 #[path = "pinned.rs"]
 mod pinned;
-pub(crate) use pinned::PinnedDisplay;
+pub(crate) use pinned::{PinnedDisplay, PinnedPrimary};
+pub(crate) use interactions::PinnedActionResult;
 #[path = "cover.rs"]
 mod cover;
 #[cfg(windows)]
@@ -31,10 +49,21 @@ mod market_state;
 #[cfg(windows)]
 #[path = "source_https.rs"]
 mod source_https;
+#[cfg(windows)]
+#[path = "source_request.rs"]
+mod source_request;
+#[cfg(windows)]
+#[path = "source_secrets.rs"]
+mod source_secrets;
 #[path = "source_read.rs"]
 mod source_read;
+#[cfg(windows)]
+#[path = "source_write.rs"]
+mod source_write;
 #[path = "script_settings.rs"]
 mod script_settings;
+#[path = "settings_info.rs"]
+mod settings_info;
 #[path = "package_data.rs"]
 mod package_data;
 #[cfg(windows)]
@@ -42,21 +71,22 @@ mod package_data;
 mod storage_backup;
 #[path = "local_ui.rs"]
 mod ui;
-pub(crate) use ui::{plugin_tag, SettingsNavigation};
+pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
 use super::{fail, Result};
 use crate::plugin_status::{PluginStatus, StatusHealth, StatusLayout};
 use crate::plugin_canvas::Canvas;
 use crate::quota_plugin::PluginQuota;
 use capabilities::Surface;
 use cover::{CoverPng, COVER_FILE};
-use interactions::{Call, EventName, InteractionState, NoticeHistory, ScriptNotice};
+use interactions::{Call, EventName, InteractionState, NoticeHistory, PinnedEntry, ScriptNotice};
 use script_settings::{valid_field, valid_fields, Choice};
 use package_data::PackageData;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use source_read::{SourceGrant, SourceKind};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -70,7 +100,9 @@ const PAGE_SHORTCUT_ENTRY: &str = "shortcuts.json";
 const SCRIPT_SOURCE_LIMIT: u64 = 256 * 1024;
 const BACKDROP_PERMISSION: &str = "screen.backdrop";
 const SOURCE_PERMISSION: &str = "source.read";
-const API_VERSION: u32 = 1;
+#[cfg(windows)]
+const SOURCE_WRITE_PERMISSION: &str = "source.write";
+const API_VERSION: u32 = 2;
 const WIRELESS_PLUGIN_ID: &str = "daozai.wireless-receivers";
 #[cfg(windows)]
 const WIRELESS_FEEDBACK_URL: &str = "https://github.com/Renly1994/xiaotang-daozai/issues/267";
@@ -167,12 +199,23 @@ struct Manifest {
     data_version: u32,
     permissions: BTreeMap<String, Value>,
     #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    write_sources: Vec<source_write::WriteSource>,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    loopback_bearer: bool,
+    #[cfg(windows)]
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    loopback_default_url: Option<String>,
+    #[cfg(windows)]
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     network: Option<source_https::Network>,
     #[cfg(windows)]
     #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
     attribution: Option<source_https::Attribution>,
     settings: Vec<Field>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    settings_info: Option<Vec<settings_info::Section>>,
     #[serde(default = "default_refresh")]
     refresh_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,12 +233,34 @@ struct Manifest {
         deserialize_with = "present_value",
         skip_serializing_if = "Option::is_none"
     )]
-    events: Option<[EventName; 1]>,
+    events: Option<Vec<EventName>>,
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    keyboard_keys: Option<Vec<String>>,
+    #[cfg(windows)]
+    #[serde(default, deserialize_with = "present_value", skip_serializing_if = "Option::is_none")]
+    file_drop: Option<plugin_file_drop::Spec>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     data: Vec<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     timezones: bool,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MailViewEntry {
+    version: u32,
+    show_unread: bool,
+    start_date_setting: Option<String>,
+    aliases_setting: Option<String>,
+}
+
+#[cfg(windows)]
+fn loopback_secret(plugin: &str, bearer: bool) -> std::io::Result<Option<String>> {
+    if !bearer { return Ok(None); }
+    source_https::load_secret(&source_https::secret_key(plugin, source_write::SECRET_SLOT))?
+        .filter(|value| source_write::valid_token(value)).map(Some)
+        .ok_or_else(|| std::io::Error::other("缺少本机数据源凭据"))
+}
+
 fn default_refresh() -> u32 {
     60
 }
@@ -212,10 +277,14 @@ struct Package {
     canvas_images: canvas_images::CanvasImages,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     font_assets: font_assets::Bundle,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pet_body_images: BTreeMap<String, String>,
     #[serde(skip)]
     page_shortcut_colors: OnceLock<BTreeMap<String, [u8; 3]>>,
     #[serde(skip)]
     appearance: OnceLock<appearance_assets::Pack>,
+    #[serde(skip)]
+    settings_info: OnceLock<Vec<settings_info::Rows>>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Record {
@@ -236,6 +305,19 @@ struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_grant: Option<SourceGrant>,
     #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    device_use_granted: bool,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    codex_tasks_granted: bool,
+    #[cfg(windows)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_shortcut: Option<plugin_selection::Shortcut>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    quota_accounts: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    launch_apps: BTreeMap<String, plugin_apps::Grant>,
+    #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source_refresh_seconds: Option<u32>,
     #[cfg(windows)]
@@ -243,6 +325,8 @@ struct Record {
     market_revoked: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     status_page_disabled: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    status_page_settings_hidden: bool,
     #[serde(default, skip_serializing_if = "NoticeHistory::is_empty")]
     notice_history: NoticeHistory,
 }
@@ -265,6 +349,16 @@ impl Record {
         if grant.kind() == SourceKind::Https && !self.network()?.accepts(grant) {
             return None;
         }
+        #[cfg(windows)]
+        {
+            let manifest = &self.package.as_ref()?.manifest;
+            match grant {
+                SourceGrant::LoopbackActions { sources, bearer, .. }
+                    if sources != &manifest.write_sources || *bearer != manifest.loopback_bearer => return None,
+                SourceGrant::Loopback(_) if !manifest.write_sources.is_empty() => return None,
+                _ => {}
+            }
+        }
         Some(grant)
     }
 
@@ -282,16 +376,6 @@ impl Record {
         Duration::from_secs(u64::from(seconds))
     }
 
-    fn read_source(&self, grant: &SourceGrant, cancelled: &AtomicBool) -> std::io::Result<String> {
-        #[cfg(windows)]
-        if let SourceGrant::Https { url } = grant {
-            let network = self.network().ok_or_else(|| std::io::Error::other("缺少 HTTPS 网络配置"))?;
-            let id = &self.package.as_ref().unwrap().manifest.id;
-            return network.read(id, url, cancelled);
-        }
-        grant.read(cancelled)
-    }
-
     fn valid(&self, id: &str) -> bool {
         if !script_settings::valid_storage(&self.storage) {
             return false;
@@ -305,8 +389,10 @@ impl Record {
                 && !package.source.trim().is_empty()
                 && package.source.len() as u64 <= manifest.source_limit()
                 && package_data::valid_snapshot(&manifest.data, &package.data)
+                && package.settings_info_rows().is_ok()
                 && (package.canvas_images.is_empty()
-                    || manifest.has_capability("status.canvas") && canvas_images::valid_snapshot(&package.canvas_images))
+                    || manifest.supports_canvas_images() && canvas_images::valid_snapshot(&package.canvas_images))
+                && package.validate_mail_view().is_ok()
                 && package.validate_page_shortcut_colors().is_ok()
                 && package.validate_appearance().is_ok()
                 && package.valid_font_assets()
@@ -358,6 +444,8 @@ pub struct MaterialSpec<'a> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
+    #[serde(skip)]
+    form_reads: BTreeSet<String>,
     #[serde(default)]
     card: String,
     #[serde(default)]
@@ -375,6 +463,26 @@ struct Output {
     storage: Value,
     #[serde(default)]
     next_refresh_at: Option<i64>,
+    #[serde(default)]
+    goto: Option<String>,
+    #[cfg(windows)]
+    #[serde(rename = "openCodexTask")]
+    open_codex_task: Option<CodexTaskRequest>,
+    #[cfg(windows)]
+    request: Option<source_write::WriteRequest>,
+    #[cfg(windows)]
+    #[serde(rename = "httpsPost")]
+    https_post: Option<Value>,
+    #[cfg(windows)]
+    #[serde(rename = "launchApp")]
+    launch_app: Option<String>,
+}
+
+#[cfg(windows)]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexTaskRequest {
+    id: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -383,6 +491,9 @@ enum SourceInput {
     Unconfigured,
     Ready { text: String },
     Offline,
+    #[cfg(windows)]
+    #[serde(rename = "offline")]
+    OfflineWithReason { reason: source_https::SourceFailure },
     #[cfg(windows)]
     #[serde(skip)]
     Multiple(BTreeMap<String, SourceInput>),
@@ -432,6 +543,12 @@ impl Manifest {
         false
     }
 
+    fn has_settings_content(&self) -> bool {
+        self.has_settings() || self.settings_info.is_some() || self.has_surface(Surface::IslandPinned)
+            || self.has_capability("selection.read") || self.has_capability("quota.read")
+            || self.has_capability("apps.launch")
+    }
+
     fn decode(contents: &str) -> Result<Self> {
         #[derive(Deserialize)]
         struct ApiHeader {
@@ -460,8 +577,20 @@ impl Manifest {
         self.runtime == "assets" && self.id == WIRELESS_PLUGIN_ID
     }
 
+    fn is_mail_view(&self) -> bool {
+        self.runtime == "assets" && self.has_capability("mail.view")
+    }
+
     fn is_page_shortcuts(&self) -> bool {
         self.runtime == "assets" && self.capabilities.as_slice() == ["navigation.shortcuts"]
+    }
+
+    fn is_pinned_component(&self) -> bool {
+        self.owner == "pages" && self.runtime == "js" && self.has_capability("island.pinned")
+    }
+
+    fn supports_canvas_images(&self) -> bool {
+        self.is_pinned_component() || self.has_capability("status.canvas")
     }
 
     fn appearance_kind(&self) -> Option<appearance_assets::Kind> {
@@ -469,16 +598,42 @@ impl Manifest {
     }
 
     fn source_kind(&self) -> Option<SourceKind> {
-        if !cfg!(windows) || self.runtime != "js" || self.permissions.len() != 1 {
+        if !cfg!(windows) || self.runtime != "js" {
             return None;
         }
-        match self.permissions.get(SOURCE_PERMISSION)?.as_str()? {
+        #[cfg(windows)]
+        if self.https_post() {
+            return Some(SourceKind::Https);
+        }
+        let read = self.permissions.get(SOURCE_PERMISSION)?.as_str()?;
+        #[cfg(windows)]
+        if self.permissions.len() == 2 && read == "loopback"
+            && self.permissions.get(SOURCE_WRITE_PERMISSION).and_then(Value::as_str) == Some("loopback")
+            && self.has_capability("action") && self.is_status_page() && source_write::valid_sources(&self.write_sources)
+        {
+            return Some(SourceKind::Loopback);
+        }
+        if self.permissions.len() != 1 { return None; }
+        match read {
             "file" => Some(SourceKind::File),
             "loopback" => Some(SourceKind::Loopback),
             #[cfg(windows)]
-            "https" => Some(SourceKind::Https),
+            "https" if self.network.as_ref().is_none_or(|network| !network.user_post) => Some(SourceKind::Https),
             _ => None,
         }
+    }
+
+    #[cfg(windows)]
+    fn https_post(&self) -> bool {
+        self.owner == "status" && self.has_capability("action") && self.permissions.len() == 1
+            && self.permissions.get(SOURCE_WRITE_PERMISSION).and_then(Value::as_str) == Some("https")
+            && self.network.as_ref().is_some_and(|network| network.user_post)
+    }
+
+    fn requires_read_source(&self) -> bool {
+        #[cfg(windows)]
+        if self.https_post() { return false; }
+        self.source_kind().is_some()
     }
 
     /// 这个插件的输出落在哪些位置，由能力表从能力和归属算出。
@@ -506,6 +661,8 @@ impl Manifest {
     fn source_limit(&self) -> u64 {
         if self.is_material() {
             MATERIAL_SOURCE_LIMIT
+        } else if self.is_mail_view() {
+            4096
         } else if self.is_page_shortcuts() {
             PAGE_SHORTCUT_SOURCE_LIMIT
         } else if let Some(kind) = self.appearance_kind() {
@@ -519,11 +676,20 @@ impl Manifest {
         self.id == "daozai.lunar-today" && self.version == "1.0.0" && self.owner == "tasks"
     }
 
+    fn min_refresh_seconds(&self) -> u32 {
+        if self.owner == "status" && self.has_capability("timer")
+            && self.source_kind() == Some(SourceKind::Loopback)
+        {
+            5
+        } else {
+            default_refresh()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         let m = self;
         if !valid_id(&m.id)
-            || !(60..=86400).contains(&m.refresh_seconds)
-            || m.api != API_VERSION
+            || !(1..=API_VERSION).contains(&m.api)
             || m.data_version != 1
             || m.name.trim().is_empty()
             || m.name.chars().count() > 80
@@ -537,6 +703,10 @@ impl Manifest {
         {
             return Err(fail("请核对插件 ID、作者、版本和 API 版本"));
         }
+        let min_refresh = m.min_refresh_seconds();
+        if !(min_refresh..=86400).contains(&m.refresh_seconds) {
+            return Err(fail(&format!("refreshSeconds 须为 {min_refresh}～86400 秒")));
+        }
         capabilities::check(&m.runtime, &m.owner, &m.capabilities).map_err(|e| fail(&e))?;
         if m.navigation_icon.is_some() && (m.owner != "status" || !m.has_capability("status.page")) {
             return Err(fail("navigationIcon 只适用于声明了 status.page 的独立功能插件"));
@@ -548,14 +718,51 @@ impl Manifest {
         }) {
             return Err(fail("titleAccent 必须是状态页插件名称的一段末尾文字"));
         }
-        if m.has_capability("event") != m.events.is_some() {
-            return Err(fail("声明 event 时须在 events 中订阅一次 focus.finished"));
+        if m.has_capability("event") != m.events.is_some()
+            || m.events.as_ref().is_some_and(|events| {
+                events.is_empty() || events.iter().enumerate().any(|(i, event)| events[..i].contains(event))
+            })
+        {
+            return Err(fail("声明 event 时须在 events 中订阅至少一个事件，每种事件只能声明一次"));
+        }
+        if m.events.as_ref().is_some_and(|events| events.contains(&EventName::DeviceUse))
+            && (!cfg!(windows) || m.owner != "status")
+        {
+            return Err(fail("device.use 需要 Windows 独立状态页"));
+        }
+        let keyboard_event = m.events.as_ref().is_some_and(|events| events.contains(&EventName::KeyboardKey));
+        if keyboard_event != m.keyboard_keys.is_some() || keyboard_event != m.has_capability("navigation.goto")
+            || m.keyboard_keys.as_deref().is_some_and(|keys| m.owner != "status" || !plugin_keyboard::valid_keys(keys))
+        {
+            return Err(fail("键盘切页仅适用于状态页，须同时声明 keyboard.key、navigation.goto 和不重复的数字键"));
+        }
+        let selection = m.events.as_ref().is_some_and(|events| events.contains(&EventName::SelectionTriggered));
+        if selection != m.has_capability("selection.read")
+            || selection && (!cfg!(windows) || m.owner != "status")
+        {
+            return Err(fail("划词读取需要 Windows 独立状态页，并同时声明 selection.read 和 selection.triggered"));
+        }
+        if (m.has_capability("codex.tasks") || m.has_capability("file.drop")) && (!cfg!(windows) || m.owner != "status") {
+            return Err(fail("Codex 任务与文件拖放需要 Windows 独立状态页"));
+        }
+        if m.has_capability("input.state") && (!cfg!(windows) || m.owner != "status" && !m.is_pinned_component()) {
+            return Err(fail("输入状态需要 Windows 状态页或页面管理中的常驻组件"));
+        }
+        #[cfg(windows)]
+        {
+            if m.has_capability("file.drop") != m.file_drop.is_some() {
+                return Err(fail("file.drop 能力须同时声明 fileDrop.extensions"));
+            }
+            if let Some(spec) = &m.file_drop {
+                spec.validate()?;
+            }
         }
         if (!m.data.is_empty() || m.timezones) && m.runtime != "js"
             || !package_data::valid_names(&m.data)
         {
             return Err(fail("只有脚本插件可声明时区与包根目录中的 JSON 数据文件"));
         }
+        settings_info::validate(m)?;
         if let Some(layout) = &m.status_layout {
             if !m.is_status_page() {
                 return Err(fail("statusLayout 只适用于声明了 status.page 的插件"));
@@ -590,7 +797,7 @@ impl Manifest {
                 return Err(fail("HTTPS 数据源需要声明 network"));
             }
             if let Some(attribution) = &m.attribution {
-                if !https || !m.network.as_ref().is_some_and(|network| attribution.valid(network)) {
+                if !https || m.https_post() || !m.network.as_ref().is_some_and(|network| attribution.valid(network)) {
                     return Err(fail("数据来源标注须使用已声明的 HTTPS 域名和有效名称"));
                 }
             }
@@ -618,6 +825,12 @@ impl Manifest {
                 || m.material.is_some()
             {
                 return Err(fail("外观资源包只接受一项资源能力和无权限的指定入口"));
+            }
+        } else if m.is_mail_view() {
+            if m.entry != "mail-view.json" || m.refresh_seconds != default_refresh()
+                || !m.permissions.is_empty() || m.material.is_some()
+            {
+                return Err(fail("邮箱视图只支持无权限的 mail-view.json 资源入口"));
             }
         } else if m.runtime == "assets" {
             if !m.is_page_shortcuts()
@@ -650,7 +863,19 @@ impl Manifest {
         } else if m.material.is_some()
             || (!m.permissions.is_empty() && m.source_kind().is_none())
         {
-            return Err(fail("脚本插件只能申请 source.read 一项权限，且不能带材质参数"));
+            return Err(fail("脚本插件的数据源权限或材质参数无效"));
+        }
+        #[cfg(windows)]
+        if (m.loopback_bearer || !m.write_sources.is_empty())
+            && m.permissions.get(SOURCE_WRITE_PERMISSION).and_then(Value::as_str) != Some("loopback")
+        {
+            return Err(fail("本机动作目标和凭据需要 source.write 权限"));
+        }
+        #[cfg(windows)]
+        if m.loopback_default_url.as_deref().is_some_and(|url|
+            m.source_kind() != Some(SourceKind::Loopback) || source_read::grant_url(url).is_err())
+        {
+            return Err(fail("loopbackDefaultUrl 需要本机回环读取权限和有效的完整回环地址"));
         }
         if m.settings.len() > 32
             || (!m.settings.is_empty() && !m.capabilities.iter().any(|c| c == "settings"))
@@ -689,7 +914,7 @@ impl Manifest {
 }
 
 fn validate_code_free_files(
-    dir: &Path, manifest: &Path, entry: &Path, material: bool, fonts: Option<&font_assets::Entry>,
+    dir: &Path, manifest: &Path, entry: &Path, material: bool, extra_file: impl Fn(&Path) -> bool,
 ) -> Result<()> {
     let (package_type, entry_type) = if material { ("材质包", "WGSL") } else { ("外观资源包", "JSON") };
     let mut folders = vec![dir.to_path_buf()];
@@ -725,7 +950,7 @@ fn validate_code_free_files(
                     && path != manifest
                     && path != dir.join(COVER_FILE)
                     && !description
-                    && !fonts.is_some_and(|fonts| fonts.files().any(|file| path == dir.join(file))))
+                    && !extra_file(&path))
             {
                 return Err(fail(&format!(
                     "{package_type}只能包含 plugin.json、一个 {entry_type} 入口、cover.png 和说明文件",
@@ -737,6 +962,16 @@ fn validate_code_free_files(
 }
 
 impl Package {
+    fn settings_info_rows(&self) -> Result<&[settings_info::Rows]> {
+        let Some(sections) = &self.manifest.settings_info else {
+            return Ok(&[]);
+        };
+        if self.settings_info.get().is_none() {
+            let _ = self.settings_info.set(settings_info::resolve(self, sections)?);
+        }
+        Ok(self.settings_info.get().unwrap())
+    }
+
     #[cfg(windows)]
     fn wireless_table(&self) -> Result<crate::bt::compat::Package> {
         let table = crate::bt::compat::Package::parse(self.source.as_bytes()).map_err(fail)?;
@@ -762,6 +997,13 @@ impl Package {
         let data = package_data::read_data(&manifest.data, |name| package_data::read_file(&base, name))?;
         let mut package = Self::from_entry(manifest, source, cover)?;
         package.data = data;
+        package.settings_info_rows()?;
+        package.read_pet_body(|name, limit| {
+            let file = cover::open_plain_file(&base.join(name), "吉祥物图片必须是包根目录的普通文件")?;
+            let mut bytes = Vec::new();
+            file.take(limit + 1).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })?;
         let manifest = &package.manifest;
         if manifest.is_material() || manifest.appearance_kind().is_some() {
             if path.file_name().and_then(|name| name.to_str()) != Some("plugin.json") {
@@ -771,12 +1013,16 @@ impl Package {
                     "外观资源包清单必须命名为 plugin.json"
                 }));
             }
-            validate_code_free_files(&base, &base.join("plugin.json"), &resolved, manifest.is_material(), package.font_entry())?;
+            validate_code_free_files(&base, &base.join("plugin.json"), &resolved, manifest.is_material(), |path| {
+                package.font_entry().is_some_and(|fonts| fonts.files().any(|file| path == base.join(file)))
+                    || path.strip_prefix(&base).ok().and_then(Path::to_str)
+                        .is_some_and(|name| package.pet_body_images.contains_key(name))
+            })?;
         }
         if let Some(entry) = package.font_entry() {
             package.font_assets = font_assets::read_local(entry, &base, package.font_base_size()?)?;
         }
-        if package.manifest.has_capability("status.canvas") {
+        if package.manifest.supports_canvas_images() {
             package.canvas_images = canvas_images::read(&base)?;
         }
         Ok(package)
@@ -793,11 +1039,16 @@ impl Package {
             data: BTreeMap::new(),
             canvas_images: BTreeMap::new(),
             font_assets: BTreeMap::new(),
+            pet_body_images: BTreeMap::new(),
             page_shortcut_colors: OnceLock::new(),
             appearance: OnceLock::new(),
+            settings_info: OnceLock::new(),
         };
+        package.validate_mail_view()?;
         package.validate_page_shortcut_colors()?;
-        package.validate_appearance()?;
+        if package.manifest.appearance_kind() != Some(appearance_assets::Kind::PetBody) {
+            package.validate_appearance()?;
+        }
         #[cfg(windows)]
         if package.manifest.is_wireless() {
             package.wireless_table()?;
@@ -806,8 +1057,38 @@ impl Package {
     }
 
     fn validate_appearance(&self) -> Result<()> {
+        if self.manifest.appearance_kind() != Some(appearance_assets::Kind::PetBody)
+            && !self.pet_body_images.is_empty()
+        {
+            return Err(fail("只有吉祥物角色包可以包含角色图片"));
+        }
         if let Some(kind) = self.manifest.appearance_kind().filter(|_| self.appearance.get().is_none()) {
-            let _ = self.appearance.set(appearance_assets::Pack::decode(kind, &self.source)?);
+            let pack = if kind == appearance_assets::Kind::PetBody {
+                let body = pet_body::Body::read(&self.source, |name, limit| {
+                    let text = self.pet_body_images.get(name).ok_or_else(|| fail(&format!("缺少吉祥物图片 {name}")))?;
+                    if text.len() as u64 > limit.div_ceil(3) * 4 {
+                        return Err(fail("吉祥物图片合计超过 512 KiB"));
+                    }
+                    Ok(STANDARD.decode(text)?)
+                })?;
+                if body.files().count() != self.pet_body_images.len() {
+                    return Err(fail("吉祥物快照包含未声明的图片"));
+                }
+                appearance_assets::Pack::PetBody(Arc::new(body))
+            } else {
+                appearance_assets::Pack::decode(kind, &self.source)?
+            };
+            let _ = self.appearance.set(pack);
+        }
+        Ok(())
+    }
+
+    fn read_pet_body(&mut self, load: impl FnMut(&str, u64) -> Result<Vec<u8>>) -> Result<()> {
+        use appearance_assets::{Kind, Pack};
+        if self.manifest.appearance_kind() == Some(Kind::PetBody) {
+            let body = pet_body::Body::read(&self.source, load)?;
+            self.pet_body_images = body.files().map(|(name, bytes)| (name.to_owned(), STANDARD.encode(bytes))).collect();
+            let _ = self.appearance.set(Pack::PetBody(Arc::new(body)));
         }
         Ok(())
     }
@@ -829,6 +1110,55 @@ impl Package {
                 .is_ok_and(|used| font_assets::valid_snapshot(entry, &self.font_assets, used)),
             None => self.font_assets.is_empty(),
         }
+    }
+
+    fn validate_mail_view(&self) -> Result<()> {
+        if self.manifest.is_mail_view() {
+            self.mail_view(&Values::new())?;
+        }
+        Ok(())
+    }
+
+    fn mail_view(&self, values: &Values) -> Result<crate::mail_manage_ui::MailView> {
+        let layout: MailViewEntry = serde_json::from_str(&self.source)
+            .map_err(|_| fail("无效的邮箱视图入口"))?;
+        if layout.version != 1 {
+            return Err(fail("不支持的邮箱视图版本"));
+        }
+        let mut view = crate::mail_manage_ui::MailView { show_unread: layout.show_unread, ..Default::default() };
+        for (key, field_type) in [(layout.start_date_setting.as_deref(), "date"), (layout.aliases_setting.as_deref(), "list")] {
+            let Some(key) = key else { continue; };
+            let Some(field) = self.manifest.settings.iter().find(|field| field.key == key && field.kind == field_type) else {
+                return Err(fail("邮箱视图引用了不存在或类型不符的设置"));
+            };
+            let value = values.get(key).unwrap_or(&field.default);
+            if !valid_field(field, value) {
+                return Err(fail("邮箱视图设置值无效"));
+            }
+            if field_type == "date" {
+                if field.default != "0001-01-01" {
+                    return Err(fail("邮箱视图起始日期默认必须为 0001-01-01（不限日期）"));
+                }
+                view.start_date = chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok()
+                    .filter(|date| *date > chrono::NaiveDate::from_ymd_opt(1, 1, 1).unwrap());
+            } else {
+                let valid = field.default == "[]" && field.item.as_ref().is_some_and(|items| {
+                    items.len() == 2 && ["address", "alias"].iter().all(|key| items.iter().any(|f| f.key == *key && f.kind == "text"))
+                });
+                if !valid {
+                    return Err(fail("邮箱别名必须是 address、alias 两个文本字段，且默认空列表"));
+                }
+                let rows = serde_json::from_str::<Vec<Values>>(value)?;
+                for mut row in rows {
+                    let address = row.remove("address").unwrap_or_default().trim().to_ascii_lowercase();
+                    let alias = row.remove("alias").unwrap_or_default().trim().to_owned();
+                    if !address.is_empty() && !alias.is_empty() && alias.chars().all(|c| !c.is_control()) {
+                        view.aliases.entry(address).or_insert(alias);
+                    }
+                }
+            }
+        }
+        Ok(view)
     }
 
     fn validate_page_shortcut_colors(&self) -> Result<()> {
@@ -908,7 +1238,50 @@ impl Package {
         mock: Option<&devtools::MockInput>,
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
+        self.render_input_with_context(values, storage, today, source, call, mock, None, None, None, None, None, logs)
+    }
+
+    fn render_input_with_context(
+        &self,
+        values: &Values,
+        storage: &Value,
+        today: &str,
+        source: SourceInput,
+        call: Call,
+        mock: Option<&devtools::MockInput>,
+        codex: Option<&Value>,
+        pinned_entry: Option<&PinnedEntry>,
+        input_state: Option<&crate::input::PluginInputState>,
+        quota_accounts: Option<Vec<Value>>,
+        launch_apps: Option<&BTreeMap<String, plugin_apps::Grant>>,
+        logs: &mut Vec<String>,
+    ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
+        if self.manifest.has_capability("island.pinned") && self.manifest.is_status_page() {
+            input["supports_pinned_primary"] = Value::Bool(true);
+            if let Some(entry) = pinned_entry {
+                input["pinnedEntry"] = serde_json::to_value(entry)?;
+            }
+        }
+        if self.manifest.has_capability("island.pinned") && self.manifest.supports_canvas_images() {
+            input["supports_pinned_side_canvas"] = Value::Bool(true);
+        }
+        if let Some(codex) = codex.filter(|_| self.manifest.has_capability("codex.tasks")) {
+            input["codexTasks"] = codex.clone();
+        }
+        if self.manifest.has_capability("input.state") {
+            input["inputState"] = serde_json::to_value(mock.and_then(|input| input.input_state.as_ref()).or(input_state))?;
+        }
+        if self.manifest.has_capability("quota.read") {
+            input["quotaAccounts"] = json!(quota_accounts.unwrap_or_default());
+        }
+        let launch_apps = launch_apps.filter(|_| self.manifest.has_capability("apps.launch"));
+        if self.manifest.has_capability("apps.launch") {
+            input["localApps"] = Value::Array(launch_apps.into_iter().flatten()
+                .map(|(id, grant)| json!({"id":id, "name":grant.name, "image":format!("app:{id}")})).collect());
+        }
+        #[cfg(windows)]
+        let can_request_host_launch = call.can_request_host_launch();
         let now = match mock.and_then(|mock| mock.now) {
             Some(millis) => chrono::DateTime::from_timestamp_millis(millis)
                 .ok_or_else(|| fail("模拟输入 now 超出 Unix 毫秒时间戳的范围"))?,
@@ -920,8 +1293,12 @@ impl Package {
         if !self.data.is_empty() {
             input["data"] = serde_json::to_value(package_data::data_input(&self.data)?)?;
         }
-        let require_source = self.manifest.source_kind().is_some();
+        let require_source = self.manifest.requires_read_source();
         let source_ready = source.ready();
+        #[cfg(windows)]
+        if self.manifest.https_post() {
+            input["httpsPostAuthorized"] = json!(source_ready);
+        }
         if require_source {
             #[cfg(windows)]
             if let Some(sources) = self.manifest.network.as_ref().and_then(|n| n.sources.as_ref()) {
@@ -940,15 +1317,56 @@ impl Package {
                 input["source"] = serde_json::to_value(source)?;
             }
         }
+        let keyboard_event = call.host_event_id(EventName::KeyboardKey).is_some();
+        let track_form = call.action().is_some_and(|(_, form)| !form.is_empty());
         let invocation = call.prepare(&mut input);
+        let invocation = if track_form { interactions::ACTION_WITH_FORM_READS } else { invocation };
         let mocked_ready = mock.and_then(|mock| mock.apply(&mut input));
         let ready = !require_source || mocked_ready.unwrap_or(source_ready);
         let raw = devtools::run_script(
             self.source.as_bytes(), &self.manifest.entry, input.to_string(), invocation, logs,
         )?;
+        let (raw, form_reads) = if track_form {
+            serde_json::from_str::<(String, BTreeSet<String>)>(&raw)?
+        } else {
+            (raw, BTreeSet::new())
+        };
         let (output, storage) = script_settings::split_output(&raw)?;
         let mut output: Output = serde_json::from_value(output)?;
         output.storage = storage;
+        output.form_reads = form_reads;
+        if output.goto.as_deref().is_some_and(|page| {
+            !keyboard_event || !self.manifest.has_capability("navigation.goto") || !plugin_keyboard::valid_page(page)
+        }) {
+            return Err(fail("goto 需要键盘事件，目标须是内置页面键或 plugin: 加插件 ID"));
+        }
+        #[cfg(windows)]
+        if output.open_codex_task.as_ref().is_some_and(|task| {
+            !can_request_host_launch || codex.is_none() || !self.manifest.has_capability("codex.tasks")
+                || !crate::plugin_status::valid_text(&task.id, 128)
+        }) {
+            return Err(fail("打开 Codex 会话需要用户点击已授权的 Codex 任务动作"));
+        }
+        #[cfg(windows)]
+        if output.request.as_ref().is_some_and(|request| {
+            !can_request_host_launch || !request.valid(&self.manifest.write_sources)
+        }) {
+            return Err(fail("本机 POST 需要用户点击及匹配的授权动作"));
+        }
+        #[cfg(windows)]
+        if output.https_post.as_ref().is_some_and(|body| {
+            !can_request_host_launch || !self.manifest.https_post() || !source_write::valid_body(body)
+        }) {
+            return Err(fail("HTTPS 提交需要用户点击、对应清单权限和有效的 JSON 对象"));
+        }
+        #[cfg(windows)]
+        if output.launch_app.as_ref().is_some_and(|id| {
+            !can_request_host_launch || output.open_codex_task.is_some()
+                || output.request.is_some() || output.https_post.is_some()
+                || !launch_apps.is_some_and(|apps| apps.contains_key(id))
+        }) {
+            return Err(fail("启动本机应用需要用户点击及已授权的应用 ID"));
+        }
         let surfaces = self.manifest.surfaces();
         let has = |surface| surfaces.contains(&surface);
         if self.manifest.legacy_calendar_card() {
@@ -985,7 +1403,9 @@ impl Package {
                 return Err(invalid("有自定义布局时，需要在 statusLayout 中加入 canvas 组件"));
             }
             let canvas = Canvas::parse(canvas).map_err(|error| invalid(&error))?;
-            canvas.validate_images(|name| self.canvas_images.contains_key(name))
+            canvas.validate_images(|name| self.canvas_images.contains_key(name)
+                || crate::plugin_canvas::app_image_key(name)
+                    .is_some_and(|key| launch_apps.is_some_and(|apps| apps.contains_key(key))))
                 .map_err(|error| invalid(&error))?;
             self.manifest.check_canvas_actions(&canvas.nodes)
                 .map_err(|error| invalid(&error.to_string()))?;
@@ -1004,16 +1424,18 @@ impl Package {
                 return Err(fail("额度来源需要返回格式有效的 quota 或 null"));
             }
         }
-        if output.notice.as_ref().is_some_and(|notice| {
-            !self.manifest.has_capability("notice") || !notice.valid()
-        }) {
-            return Err(fail("插件提醒需要 notice 能力以及格式有效的 id、title 和 body"));
+        if let Some(notice) = &mut output.notice {
+            if !self.manifest.has_capability("notice") {
+                return Err(fail("插件提醒需要声明 notice 能力"));
+            }
+            notice.validate(logs)?;
         }
         if output.pinned.as_ref().is_some_and(|pinned| !has(Surface::IslandPinned) || !pinned.valid()) {
             return Err(fail("常驻位需要声明 island.pinned 并返回符合格式的 pinned"));
         }
         if let Some(pinned) = &output.pinned {
             pinned.validate_canvas(self)?;
+            pinned.validate_primary(self, output.status.as_ref())?;
         }
         if !ready {
             output.status = None;
@@ -1054,13 +1476,86 @@ enum Rendered {
     Output(Output, Option<Staged>),
     StatusOffline,
 }
+enum RefreshDeadline {
+    Fixed(Instant),
+    Loopback {
+        started_at: Instant,
+        failures: u32,
+        attempt_interval: Duration,
+    },
+}
+
+impl RefreshDeadline {
+    fn loopback(now: Instant, interval: Duration, previous: Option<&Self>) -> Self {
+        let failures = match previous {
+            Some(Self::Loopback { failures, .. }) => *failures,
+            _ => 0,
+        };
+        Self::Loopback { started_at: now, failures, attempt_interval: interval }
+    }
+
+    fn due(&self, interval: impl FnOnce() -> Duration) -> Instant {
+        match self {
+            Self::Fixed(at) => *at,
+            Self::Loopback { started_at, failures, attempt_interval } => {
+                let interval = interval();
+                // 切回前台可以加快成功后的刷新，不能缩短已经开始的失败退避。
+                let interval = if *failures > 0 { interval.max(*attempt_interval) } else { interval };
+                *started_at + interval * (1 << failures.saturating_sub(1))
+            }
+        }
+    }
+
+    fn record_result(&mut self, succeeded: bool) {
+        if let Self::Loopback { failures, .. } = self {
+            *failures = if succeeded { 0 } else { (*failures + 1).min(4) };
+        }
+    }
+}
+
 struct Job {
     cancelled: Arc<AtomicBool>,
     reading_source: bool,
+    action: Option<(String, Values)>,
+    #[cfg(windows)]
+    requires_visible_action: bool,
+    is_refresh: bool,
+    background_refresh: bool,
+    pinned_entry: Option<PinnedEntry>,
+    settings_refresh: bool,
+    keyboard_event: Option<String>,
     #[cfg(windows)]
     fetch: std::sync::mpsc::Receiver<source_https::FetchState>,
-    result: std::thread::JoinHandle<std::result::Result<Rendered, String>>,
+    #[cfg(test)]
+    worker: std::thread::JoinHandle<()>,
+    result: std::sync::mpsc::Receiver<std::result::Result<Rendered, String>>,
 }
+#[cfg(windows)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct MarketBrowsePreferences {
+    list: bool,
+    paged: bool,
+}
+
+#[cfg(windows)]
+impl MarketBrowsePreferences {
+    const FILE: &'static str = "market-browse.json";
+
+    fn read(dir: &Path) -> Self {
+        fs::read(dir.join(Self::FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(self, dir: &Path) -> Result<()> {
+        fs::create_dir_all(dir)?;
+        crate::model::atomic_write(&dir.join(Self::FILE), &serde_json::to_vec(&self)?)?;
+        Ok(())
+    }
+}
+
 pub struct LocalPlugins {
     jobs: BTreeMap<String, Job>,
     devtools: devtools::DevTools,
@@ -1076,6 +1571,8 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
     #[cfg(windows)]
+    market_browse_preferences: MarketBrowsePreferences,
+    #[cfg(windows)]
     market_metrics: market_metrics::MarketMetrics,
     invalid: std::collections::BTreeSet<String>,
     dir: PathBuf,
@@ -1087,12 +1584,26 @@ pub struct LocalPlugins {
     /// 上一轮开着的输出位置。模块重新打开时，让其他归属的插件立刻补算这个位置的内容。
     live: Vec<Surface>,
     quota: BTreeMap<String, PluginQuota>,
+    quota_accounts: Vec<plugin_quota_read::Share>,
+    quota_shares_updated: Option<(Instant, bool)>,
     status: BTreeMap<String, std::result::Result<(u64, PluginStatus), StatusHealth>>,
     interactions: InteractionState,
+    keyboard_jump: Option<(String, String)>,
+    #[cfg(windows)]
+    selection: plugin_selection::Session,
+    input_state: Option<crate::input::PluginInputState>,
+    #[cfg(windows)]
+    device_use: device_use::Monitor,
+    #[cfg(windows)]
+    codex_watcher: super::codex_tasks::Watcher,
+    #[cfg(windows)]
+    codex_snapshot: super::codex_tasks::Snapshot,
     calendar_day: String,
-    next: BTreeMap<String, Instant>,
+    next: BTreeMap<String, RefreshDeadline>,
     #[cfg(windows)]
     source_fetch: BTreeMap<String, source_https::FetchState>,
+    #[cfg(windows)]
+    source_settings_pending: std::collections::BTreeSet<String>,
     errors: BTreeMap<String, String>,
     notice: String,
     pending: Option<String>,
@@ -1119,6 +1630,8 @@ impl LocalPlugins {
             #[cfg(windows)]
             market_favorites: Default::default(),
             #[cfg(windows)]
+            market_browse_preferences: MarketBrowsePreferences::read(&dir),
+            #[cfg(windows)]
             market_metrics: market_metrics::MarketMetrics::open(&dir),
             invalid: Default::default(),
             #[cfg(feature = "sdk-material")]
@@ -1131,12 +1644,26 @@ impl LocalPlugins {
             markers: BTreeMap::new(),
             live: Vec::new(),
             quota: BTreeMap::new(),
+            quota_accounts: Vec::new(),
+            quota_shares_updated: None,
             status: BTreeMap::new(),
             interactions: InteractionState::default(),
+            keyboard_jump: None,
+            #[cfg(windows)]
+            selection: Default::default(),
+            input_state: None,
+            #[cfg(windows)]
+            device_use: Default::default(),
+            #[cfg(windows)]
+            codex_watcher: Default::default(),
+            #[cfg(windows)]
+            codex_snapshot: Default::default(),
             calendar_day: String::new(),
             next: BTreeMap::new(),
             #[cfg(windows)]
             source_fetch: BTreeMap::new(),
+            #[cfg(windows)]
+            source_settings_pending: Default::default(),
             errors: BTreeMap::new(),
             notice: String::new(),
             pending: None,
@@ -1212,6 +1739,12 @@ impl LocalPlugins {
         self.dir.join(format!("local-{id}.json"))
     }
     fn put(&mut self, id: &str, r: Record) -> Result<()> {
+        if r.enabled && r.package.as_ref().is_some_and(|p| p.manifest.is_mail_view())
+            && self.records.iter().any(|(other, record)| other != id && record.enabled
+                && record.package.as_ref().is_some_and(|p| p.manifest.is_mail_view()))
+        {
+            return Err(fail("只能启用一个邮箱视图，请先停用当前使用的插件"));
+        }
         let shortcuts_changed = r.is_page_shortcuts()
             || self.records.get(id).is_some_and(Record::is_page_shortcuts);
         if r.enabled
@@ -1223,7 +1756,18 @@ impl LocalPlugins {
         if !r.enabled || r.package.is_none() {
             self.forget_appearance(id)?;
         }
-        crate::model::atomic_write(&self.path(id), &serde_json::to_vec(&r)?)?;
+        let encoded = serde_json::to_vec(&r)?;
+        let pin_on_install = r.package.as_ref().is_some_and(|pkg| pkg.manifest.is_pinned_component())
+            && !self.is_pinned_component(id) && !self.pinned.order.iter().any(|item| item == id);
+        if pin_on_install {
+            let mut order = self.pinned.order.clone();
+            order.push(id.to_owned());
+            self.pinned.save(&self.dir, order)?;
+        }
+        if let Err(error) = crate::model::atomic_write(&self.path(id), &encoded) {
+            if pin_on_install { self.set_pinned(id, false)?; }
+            return Err(error.into());
+        }
         self.records.insert(id.into(), r);
         self.restore_pins();
         if shortcuts_changed {
@@ -1239,12 +1783,22 @@ impl LocalPlugins {
         Ok(())
     }
 
+    pub(crate) fn is_pinned_component(&self, id: &str) -> bool {
+        self.records.get(id).and_then(|r| r.package.as_ref()).is_some_and(|pkg| pkg.manifest.is_pinned_component())
+    }
+
     fn refresh_page_shortcuts(&mut self) {
         self.active_page_shortcuts = self
             .records
             .iter()
             .find(|(_, record)| record.enabled && record.is_page_shortcuts())
             .map(|(id, _)| id.clone());
+    }
+
+    pub(crate) fn active_mail_view(&self) -> Option<(&str, crate::mail_manage_ui::MailView)> {
+        let (id, record) = self.records.iter().find(|(_, record)| record.enabled
+            && record.package.as_ref().is_some_and(|package| package.manifest.is_mail_view()))?;
+        Some((id.as_str(), record.package.as_ref()?.mail_view(&record.values).ok()?))
     }
 
     pub(crate) fn active_page_shortcut_colors(&self) -> Option<&BTreeMap<String, [u8; 3]>> {
@@ -1378,7 +1932,11 @@ impl LocalPlugins {
         self.pinned.set_output(id, None);
         self.next.remove(id);
         #[cfg(windows)]
-        self.source_fetch.remove(id);
+        {
+            self.source_fetch.remove(id);
+            self.source_settings_pending.remove(id);
+            self.device_use.forget(id);
+        }
         self.errors.remove(id);
         self.drafts.remove(id);
     }
@@ -1405,10 +1963,19 @@ impl LocalPlugins {
             material_granted: false,
             source_grant: None,
             #[cfg(windows)]
+            device_use_granted: false,
+            #[cfg(windows)]
+            codex_tasks_granted: false,
+            #[cfg(windows)]
+            selection_shortcut: None,
+            quota_accounts: BTreeSet::new(),
+            launch_apps: BTreeMap::new(),
+            #[cfg(windows)]
             source_refresh_seconds: None,
             #[cfg(windows)]
             market_revoked: false,
             status_page_disabled: false,
+            status_page_settings_hidden: false,
             notice_history: NoticeHistory::default(),
         };
         if let Some(old) = self.records.get(&id) {
@@ -1460,17 +2027,33 @@ impl LocalPlugins {
     }
 
     pub(crate) fn set_status_page_enabled(&mut self, id: &str, on: bool) -> Result<()> {
+        self.set_status_page_display(id, on, false)
+    }
+
+    pub(crate) fn set_status_page_display(&mut self, id: &str, on: bool, hide_settings: bool) -> Result<()> {
         let mut record = self.installed(id)?;
-        if !record.package.as_ref().unwrap().manifest.is_status_page() {
+        let manifest = &record.package.as_ref().unwrap().manifest;
+        if manifest.owner != "status" || !manifest.is_status_page() {
             return Err(fail("此插件没有独立状态页"));
         }
         let disabled = !on;
-        if record.status_page_disabled != disabled {
+        let settings_hidden = disabled && hide_settings;
+        let runtime_changed = record.status_page_disabled != disabled;
+        if runtime_changed || record.status_page_settings_hidden != settings_hidden {
             record.status_page_disabled = disabled;
+            record.status_page_settings_hidden = settings_hidden;
             self.put(id, record)?;
-            self.forget_view(id);
+            if runtime_changed {
+                self.forget_view(id);
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn status_page_settings_hidden(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            record.status_page_disabled && record.status_page_settings_hidden
+        })
     }
 
     #[cfg(windows)]
@@ -1483,54 +2066,6 @@ impl LocalPlugins {
         self.records.get(id)?.source_grant()
     }
 
-    #[cfg(windows)]
-    fn set_source_grant(&mut self, id: &str, grant: Option<SourceGrant>) -> Result<()> {
-        self.set_source_grant_with_secret(id, grant, None)
-    }
-
-    #[cfg(windows)]
-    fn set_source_grant_with_secret(&mut self, id: &str, grant: Option<SourceGrant>, secret: Option<&str>) -> Result<()> {
-        let mut record = self.installed(id)?;
-        let kind = record.source_kind().ok_or_else(|| fail("此插件未声明数据源"))?;
-        if grant.as_ref().is_some_and(|grant| grant.kind() != kind) {
-            return Err(fail("数据源类型与插件申请不一致"));
-        }
-        let credential = record.network().and_then(|network| network.credential.as_ref());
-        let previous_secret = if let Some(grant) = grant.as_ref().filter(|grant| grant.kind() == SourceKind::Https) {
-            if !record.network().is_some_and(|network| network.accepts(grant)) {
-                return Err(fail("授权范围与插件的 HTTPS 数据源声明不一致"));
-            }
-            if let Some(config) = credential {
-                let secret = secret.ok_or_else(|| fail("请输入数据源密钥"))?;
-                config.header_value(secret)?;
-                self.forget_view(id);
-                let previous = source_https::load_secret(id)?;
-                source_https::save_secret(id, secret)?;
-                Some(previous)
-            } else {
-                None
-            }
-        } else {
-            if credential.is_some() && grant.is_none() {
-                self.forget_view(id);
-                source_https::delete_secret(id)?;
-            }
-            None
-        };
-        if record.source_grant != grant {
-            record.source_grant = grant;
-            if let Err(error) = self.put(id, record) {
-                match previous_secret {
-                    Some(Some(previous)) => source_https::save_secret(id, &previous)?,
-                    Some(None) => source_https::delete_secret(id)?,
-                    None => {}
-                }
-                return Err(error);
-            }
-            self.forget_view(id);
-        }
-        Ok(())
-    }
     fn save(&mut self, id: &str, v: Values) -> Result<()> {
         let mut r = self.installed(id)?;
         #[cfg(windows)]
@@ -1557,18 +2092,155 @@ impl LocalPlugins {
         {
             return Err(fail("请检查设置格式和取值范围"));
         }
+        #[cfg(windows)]
+        let keep_sources = matches!(r.source_grant(), Some(SourceGrant::HttpsSources { .. }))
+            && r.network().is_some_and(|network| network.same_source_urls(&r.values, &v));
+        #[cfg(windows)]
+        let interval = r.refresh_interval();
+        // 重新保存置顶轮播时，解除便签内临时选择的单张常驻。
+        if id == "daozai.notes" && v.get("pin_mode").is_some_and(|mode| mode == "rotate") {
+            if let Some(storage) = r.storage.as_object_mut() {
+                storage.remove("pin_override");
+            }
+        }
         r.values = v;
         self.put(id, r)?;
+        #[cfg(windows)]
+        if keep_sources {
+            // 旧设置只允许回收已开始的网络读取，不再提交画面或私有存储。
+            if let Some(fetch) = self.source_fetch.get_mut(id) {
+                let previous = fetch.next_due();
+                fetch.set_interval(interval);
+                if let Some(due) = fetch.next_due() {
+                    let next = self.next.entry(id.to_owned()).or_insert(RefreshDeadline::Fixed(due));
+                    if let RefreshDeadline::Fixed(next) = next {
+                        *next = if Some(*next) == previous { due } else { (*next).min(due) };
+                    }
+                }
+            }
+            self.source_settings_pending.insert(id.to_owned());
+            self.interactions.forget(id);
+            self.errors.remove(id);
+            self.drafts.remove(id);
+            return Ok(());
+        }
         self.forget_view(id);
         Ok(())
     }
-    fn uninstall(&mut self, id: &str, keep: bool) -> Result<()> {
-        let mut r = self.installed(id)?;
-        #[cfg(windows)]
-        if r.network().is_some_and(|network| network.credential.is_some()) {
-            self.forget_view(id);
-            source_https::delete_secret(id)?;
+    #[cfg(windows)]
+    fn codex_tasks_granted(&self, id: &str) -> bool {
+        self.records.get(id).is_some_and(|record| {
+            record.codex_tasks_granted
+                && record.package.as_ref().is_some_and(|pkg| pkg.manifest.has_capability("codex.tasks"))
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn codex_live_granted(&self, id: &str) -> bool {
+        self.codex_tasks_granted(id)
+            && self.records.get(id).is_some_and(|record| {
+                record.enabled && record.owner_on(false, false, false)
+            })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_codex_tasks_grant(&mut self, id: &str, granted: bool) -> Result<()> {
+        let mut record = self.installed(id)?;
+        if !record.package.as_ref().unwrap().manifest.has_capability("codex.tasks") {
+            return Err(fail("此插件未声明 Codex 任务能力"));
         }
+        if record.codex_tasks_granted != granted {
+            record.codex_tasks_granted = granted;
+            self.put(id, record)?;
+            self.forget_view(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn set_selection_shortcut(&mut self, id: &str, shortcut: Option<plugin_selection::Shortcut>) -> Result<()> {
+        let mut record = self.installed(id)?;
+        if !record.package.as_ref().unwrap().manifest.has_capability("selection.read") {
+            return Err(fail("此插件未声明划词读取能力"));
+        }
+        if shortcut.is_some() && self.records.iter().any(|(owner, other)| {
+            owner != id && other.selection_shortcut.is_some()
+        }) {
+            return Err(fail(crate::tr!("请先撤销另一个插件的划词授权", "Revoke selection access for the other plugin first")));
+        }
+        if record.selection_shortcut != shortcut {
+            record.selection_shortcut = shortcut;
+            self.put(id, record)?;
+            self.forget_view(id);
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn selection_owner(&self) -> Option<(String, plugin_selection::Shortcut)> {
+        self.records.iter().find_map(|(id, record)| {
+            let shortcut = record.selection_shortcut?;
+            (record.enabled && !record.market_revoked && record.owner_on(false, false, false)
+                && record.subscribes_to(EventName::SelectionTriggered)).then(|| (id.clone(), shortcut))
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_selection(&mut self, ctx: &eframe::egui::Context, visible: bool) {
+        let owner = visible.then(|| self.selection_owner()).flatten();
+        self.interactions.discard_selections(owner.as_ref().map(|(id, _)| id.as_str()));
+        if let Some((id, started, text)) = self.selection.poll(ctx, owner) {
+            self.deliver_selection(id, started, text);
+        }
+    }
+
+    #[cfg(windows)]
+    fn deliver_selection(&mut self, id: String, started: Instant, text: String) {
+        if started.elapsed() < plugin_selection::MAX_AGE
+            && self.selection_owner().is_some_and(|(owner, _)| owner == id)
+        {
+            self.interactions.queue_selection(id, started, text);
+        }
+    }
+
+    pub(crate) fn set_input_state(&mut self, state: crate::input::PluginInputState) {
+        if self.input_state.as_ref() == Some(&state) {
+            return;
+        }
+        self.input_state = Some(state);
+        self.next.retain(|id, _| !self.records.get(id).is_some_and(|record| {
+            record.enabled && record.source_kind().is_none()
+                && record.package.as_ref().is_some_and(|pkg| pkg.manifest.has_capability("input.state"))
+        }));
+    }
+
+    #[cfg(windows)]
+    fn poll_codex_tasks(&mut self) {
+        let active = |record: &Record| {
+            record.enabled && record.codex_tasks_granted && record.owner_on(false, false, false)
+                && record.package.as_ref().is_some_and(|pkg| pkg.manifest.has_capability("codex.tasks"))
+        };
+        let enabled = self.records.values().any(active);
+        let changed = self.codex_watcher.poll(enabled);
+        if !enabled {
+            self.codex_snapshot = Default::default();
+        } else if let Some(snapshot) = changed {
+            self.codex_snapshot = snapshot;
+            self.next.retain(|id, _| !active(&self.records[id]));
+        }
+    }
+
+    fn uninstall(&mut self, id: &str, keep: bool) -> Result<()> {
+        let record = self.installed(id)?;
+        #[cfg(windows)]
+        return source_secrets::with_changes(id, &source_secrets::cleared_record(&record), || {
+            self.finish_uninstall(id, keep, record)
+        });
+        #[cfg(not(windows))]
+        self.finish_uninstall(id, keep, record)
+    }
+
+    fn finish_uninstall(&mut self, id: &str, keep: bool, mut r: Record) -> Result<()> {
         #[cfg(feature = "sdk-material")]
         if self.selected_material.as_deref() == Some(id) {
             self.activate_material(None, false)?;
@@ -1578,7 +2250,16 @@ impl LocalPlugins {
             r.enabled = false;
             r.material_granted = false;
             r.source_grant = None;
+            r.quota_accounts.clear();
+            r.launch_apps.clear();
+            #[cfg(windows)]
+            {
+                r.device_use_granted = false;
+                r.codex_tasks_granted = false;
+                r.selection_shortcut = None;
+            }
             r.status_page_disabled = false;
+            r.status_page_settings_hidden = false;
             self.put(id, r)?
         } else {
             self.forget_appearance(id)?;
@@ -1620,17 +2301,33 @@ impl LocalPlugins {
                 .is_some_and(|package| package.manifest.owner == owner)
         };
         match owner {
-            "tasks" => self.cards.clear(),
-            "calendar" => self.markers.clear(),
-            "quota" => self.quota.clear(),
+            "tasks" => {
+                self.cards.clear();
+                self.live.retain(|surface| *surface != Surface::TasksCard);
+            }
+            "calendar" => {
+                self.markers.clear();
+                self.live.retain(|surface| *surface != Surface::CalendarMarker);
+            }
+            "quota" => {
+                self.quota.clear();
+                self.live.retain(|surface| *surface != Surface::Quota);
+            }
             "status" => self.status.clear(),
             _ => {}
         }
+        self.cards.retain(|id, _| !belongs(id));
+        self.markers.retain(|id, _| !belongs(id));
+        self.quota.retain(|id, _| !belongs(id));
         self.next.retain(|id, _| !belongs(id));
         self.status.retain(|id, _| !belongs(id));
         self.interactions.retain(|id| !belongs(id));
         #[cfg(windows)]
-        self.source_fetch.retain(|id, _| !belongs(id));
+        {
+            self.source_fetch.retain(|id, _| !belongs(id));
+            self.source_settings_pending.retain(|id| !belongs(id));
+            self.device_use.retain(|id| !belongs(id));
+        }
         self.pinned.retain_outputs(|id| !belongs(id));
         for (id, job) in &self.jobs {
             if belongs(id) {
@@ -1644,8 +2341,22 @@ impl LocalPlugins {
         self.tick_features(tasks_on, calendar_on, false, today);
     }
 
+    #[cfg(test)]
     pub(crate) fn tick_features(&mut self, tasks_on: bool, calendar_on: bool, quota_on: bool, today: &str) {
-        self.poll_local_reloads(Instant::now());
+        self.tick_features_with_visible_status(tasks_on, calendar_on, quota_on, today, |_| false);
+    }
+
+    pub(crate) fn tick_features_with_visible_status(
+        &mut self, tasks_on: bool, calendar_on: bool, quota_on: bool, today: &str, visible: impl Fn(&str) -> bool,
+    ) {
+        self.tick_features_at(tasks_on, calendar_on, quota_on, today, visible, Instant::now());
+    }
+
+    fn tick_features_at(
+        &mut self, tasks_on: bool, calendar_on: bool, quota_on: bool, today: &str, visible: impl Fn(&str) -> bool, now: Instant,
+    ) {
+        let standard_interval = Duration::from_secs(u64::from(default_refresh()));
+        self.poll_local_reloads(now);
         #[cfg(windows)]
         self.poll_market();
         let new_day = calendar_on && self.calendar_day != today;
@@ -1656,45 +2367,94 @@ impl LocalPlugins {
         ] {
             let was_on = self.live.contains(&surface);
             if !on {
-                self.pause_owner(owner);
-                self.live.retain(|live| *live != surface);
+                if was_on {
+                    self.pause_owner(owner);
+                }
             } else if !was_on || (surface == Surface::CalendarMarker && new_day) {
                 if was_on {
                     // 换日：昨天的标注作废，日程归属的插件也重新计算。
                     self.pause_owner(owner);
                 }
                 self.recompute_surface(owner, surface);
-                if !was_on {
-                    self.live.push(surface);
-                }
+                self.live.push(surface);
             }
         }
         if calendar_on {
             self.calendar_day = today.to_owned();
         }
+        #[cfg(windows)]
+        {
+            self.tick_device_use(tasks_on, calendar_on, quota_on);
+            self.poll_codex_tasks();
+        }
+        #[cfg(windows)]
+        for (id, job) in &self.jobs {
+            if job.requires_visible_action && !visible(id) {
+                job.cancelled.store(true, Ordering::Release);
+            }
+        }
         let finished: Vec<_> = self
             .jobs
             .iter()
-            .filter(|(_, j)| j.result.is_finished())
-            .map(|(id, _)| id.clone())
+            .filter_map(|(id, job)| match job.result.try_recv() {
+                Ok(result) => Some((id.clone(), result)),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => Some((id.clone(), Err("插件线程退出".into()))),
+            })
             .collect();
-        for id in finished {
+        for (id, result) in finished {
             let job = self.jobs.remove(&id).unwrap();
+            let is_action = job.action.is_some();
             if job.cancelled.load(Ordering::Acquire) {
                 continue;
             }
             #[cfg(windows)]
-            if let Ok(fetch) = job.fetch.try_recv() {
-                if let Some(next) = fetch.next_due() {
-                    self.next.insert(id.clone(), next);
+            {
+                if let Ok(mut fetch) = job.fetch.try_recv() {
+                    fetch.set_interval(self.records[&id].refresh_interval());
+                    if let Some(next) = fetch.next_due() {
+                        self.next.insert(id.clone(), RefreshDeadline::Fixed(next));
+                    }
+                    self.source_fetch.insert(id.clone(), fetch);
                 }
-                self.source_fetch.insert(id.clone(), fetch);
+                if self.source_settings_pending.contains(&id) {
+                    continue;
+                }
             }
-            let result = job
-                .result
-                .join()
-                .unwrap_or_else(|_| Err("插件线程退出".into()))
-                .and_then(|rendered| {
+            let preserve_status = job.settings_refresh && self.status.get(&id).is_some_and(|entry| {
+                entry.as_ref().is_ok_and(|(_, status)| status.fresh_at(chrono::Utc::now().timestamp())
+                    && status.state != crate::plugin_status::StatusState::Offline)
+            });
+            self.interactions.action_changed |= is_action;
+            let stale_view = job.pinned_entry.as_ref() != self.interactions.entry_for(&id);
+            if stale_view && job.is_refresh {
+                continue;
+            }
+            #[cfg(windows)]
+            if let Ok(Rendered::Output(output, _)) = &result {
+                if let Some(app) = &output.launch_app {
+                    let opened = if visible(&id) { self.launch_granted_app(&id, app) }
+                        else { Err(fail("请在插件可见时启动已授权的应用")) };
+                    if let Err(error) = opened {
+                        self.interactions.finish_pinned_action(&id, false);
+                        self.errors.insert(id, error.to_string());
+                        continue;
+                    }
+                }
+                if let Some(task) = &output.open_codex_task {
+                    let opened = if self.codex_tasks_granted(&id) {
+                        self.codex_snapshot.open_task(&task.id)
+                    } else {
+                        Err("请先授权 Codex 任务")
+                    };
+                    if let Err(error) = opened {
+                        self.interactions.finish_pinned_action(&id, false);
+                        self.errors.insert(id, error.to_owned());
+                        continue;
+                    }
+                }
+            }
+            let result = result.and_then(|rendered| {
                     let Rendered::Output(mut output, staged) = rendered else {
                         return Ok(None);
                     };
@@ -1705,15 +2465,31 @@ impl LocalPlugins {
                     }
                     Ok(Some(output))
                 });
+            if is_action {
+                self.interactions.finish_pinned_action(&id, matches!(&result, Ok(Some(_))));
+            }
+            if let Some(next) = self.next.get_mut(&id) {
+                next.record_result(matches!(&result, Ok(Some(_))));
+            }
             match result {
-                Ok(Some(Output { card, marker, quota, status, notice, next_refresh_at, pinned, .. })) => {
-                    self.interactions.forms.remove(&id);
+                Ok(Some(ref output)) if preserve_status && output.status.as_ref().is_none_or(|status| {
+                    status.state == crate::plugin_status::StatusState::Offline
+                }) => {}
+                Ok(Some(Output { card, marker, quota, status, notice, next_refresh_at, pinned, goto, form_reads, .. })) => {
+                    if let Some((event, page)) = job.keyboard_event.zip(goto) {
+                        self.keyboard_jump = Some((event, page));
+                    }
                     #[cfg(windows)]
                     if let Some(notice) = notice {
                         self.interactions.notices.insert(id.clone(), notice);
                     }
                     #[cfg(not(windows))]
                     let _ = notice;
+                    // 切页前受理的动作和事件照常生效，页面由新入口的刷新绘制。
+                    if stale_view { continue; }
+                    let previous = self.status.get(&id).and_then(|result| result.as_ref().ok()).map(|(_, status)| status);
+                    let submitted = job.action.as_ref().map(|(_, form)| (form, &form_reads));
+                    self.interactions.update_form(&id, previous, status.as_ref(), job.background_refresh, submitted);
                     self.errors.remove(&id);
                     let Some(manifest) = self
                         .records
@@ -1723,12 +2499,18 @@ impl LocalPlugins {
                     else {
                         continue;
                     };
-                    if let Some(at) = next_refresh_at {
-                        if manifest.capabilities.iter().any(|cap| cap == "timer") {
-                            let delay = script_settings::next_delay(chrono::Utc::now().timestamp(), at, manifest.refresh_seconds);
-                            let now = Instant::now();
-                            if let Some(next) = self.next.get_mut(&id) {
-                                *next = (*next).min(now + delay).max(now + Duration::from_secs(60));
+                    if let (Some(at), Some(RefreshDeadline::Fixed(next))) =
+                        (next_refresh_at, self.next.get_mut(&id))
+                    {
+                        if manifest.has_capability("timer") {
+                            let delay = script_settings::next_delay(
+                                chrono::Utc::now().timestamp(), at, manifest.refresh_seconds.max(default_refresh()),
+                            );
+                            let script_due = (now + delay).max(now + standard_interval);
+                            if job.settings_refresh && !job.reading_source {
+                                *next = (*next).min(script_due);
+                            } else {
+                                *next = (*next).min(script_due).max(now + standard_interval);
                             }
                         }
                     }
@@ -1772,18 +2554,31 @@ impl LocalPlugins {
                         }
                     }
                 }
+                _ if stale_view => {}
+                Ok(None) if preserve_status => {}
                 Ok(None) => {
                     self.errors.remove(&id);
-                    self.interactions.forms.remove(&id);
+                    if !job.background_refresh { self.interactions.forms.remove(&id); }
                     self.pinned.set_output(&id, None);
                     self.status.insert(id, Err(StatusHealth::Offline));
+                }
+                Err(e) if e == devtools::SCRIPT_TIMEOUT && !is_action => {
+                    if !job.reading_source && !self.errors.get(&id).is_some_and(|error| error == &e) {
+                        // 调度超时后用原输入补算一次，已有画面与常驻继续显示。
+                        self.next.remove(&id);
+                    }
+                    self.errors.insert(id, e);
+                }
+                Err(e) if is_action || preserve_status => {
+                    // 动作未提交，保留上一帧和表单，用户可以直接重试。
+                    self.errors.insert(id, e);
                 }
                 Err(e) => {
                     self.cards.remove(&id);
                     self.markers.remove(&id);
                     self.quota.remove(&id);
                     self.status.remove(&id);
-                    self.interactions.forms.remove(&id);
+                    if !job.background_refresh { self.interactions.forms.remove(&id); }
                     self.pinned.set_output(&id, None);
                     self.errors.insert(id, e);
                 }
@@ -1792,18 +2587,23 @@ impl LocalPlugins {
         if self.jobs.len() >= 2 {
             return;
         }
-        let now = Instant::now();
         let due: Vec<_> = self
             .records
             .iter()
             .filter(|(id, r)| {
+                #[cfg(windows)]
+                let settings_due = self.source_settings_pending.contains(*id);
+                #[cfg(not(windows))]
+                let settings_due = false;
                 !self.jobs.contains_key(*id)
+                    && !self.interactions.holds_page(id)
                     && !self.interactions.notices.contains_key(*id)
                     && r.enabled
                     && r.package.as_ref().is_some_and(|pkg| {
                         r.owner_on(tasks_on, calendar_on, quota_on)
-                            && (self.interactions.has_call(id) || self.next.get(*id).is_none_or(|t| {
-                                *t <= now && pkg.manifest.has_capability("timer")
+                            && (settings_due || self.interactions.has_call(id) || self.next.get(*id).is_none_or(|next| {
+                                pkg.manifest.has_capability("timer")
+                                    && next.due(|| if visible(id) { r.refresh_interval() } else { standard_interval }) <= now
                             }))
                     })
             })
@@ -1813,16 +2613,56 @@ impl LocalPlugins {
             if self.jobs.len() >= 2 {
                 break;
             }
-            let reading_source = self.records[&id].source_grant().is_some();
+            #[cfg(windows)]
+            let cached_source = if self.source_settings_pending.contains(&id) {
+                self.records[&id].network().zip(self.source_fetch.get(&id))
+                    .and_then(|(network, fetch)| network.cached_sources(fetch))
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let cached_source: Option<SourceInput> = None;
+            let record = &self.records[&id];
+            let reading_source = cached_source.is_none() && record.source_grant().is_some()
+                && (record.package.as_ref().unwrap().manifest.requires_read_source() || self.interactions.has_call(&id));
             // 慢数据源只占一个后台名额，普通插件仍可刷新。
             if reading_source && self.jobs.values().any(|job| job.reading_source) {
                 continue;
             }
-            let call = self.interactions.pop_call(&id);
+            #[cfg(windows)]
+            let settings_refresh = self.source_settings_pending.remove(&id);
+            #[cfg(not(windows))]
+            let settings_refresh = false;
+            let background_refresh = !settings_refresh && !self.interactions.has_call(&id);
+            let call = if settings_refresh { Call::Refresh } else { self.interactions.pop_call(&id) };
+            #[cfg(windows)]
+            if matches!(&call, Call::Selection { started, .. } if started.elapsed() >= plugin_selection::MAX_AGE) {
+                continue;
+            }
+            let pinned_entry = call.pinned_entry(self.interactions.entry_for(&id)).cloned();
+            let worker_entry = pinned_entry.clone();
+            let action = call.action().map(|(id, form)| (id.to_owned(), form.clone()));
+            let is_action = action.is_some();
+            let is_refresh = matches!(&call, Call::Refresh);
+            #[cfg(windows)]
+            let requires_visible_action = call.write_action_id().is_some() && self.records[&id].package.as_ref()
+                .is_some_and(|pkg| !pkg.manifest.write_sources.is_empty()
+                    || pkg.manifest.https_post() || pkg.manifest.has_capability("apps.launch"));
+            #[cfg(windows)]
+            if requires_visible_action && !visible(&id) { continue; }
+            let keyboard_event = call.host_event_id(EventName::KeyboardKey).map(str::to_owned);
             let mut r = self.records[&id].clone();
             let today = today.to_owned();
             let interval = r.refresh_interval();
-            self.next.insert(id.clone(), now + interval);
+            if cached_source.is_none() {
+                let next = if interval < standard_interval && r.source_kind() == Some(SourceKind::Loopback) {
+                    let attempt_interval = if visible(&id) { interval } else { standard_interval };
+                    RefreshDeadline::loopback(now, attempt_interval, self.next.get(&id))
+                } else {
+                    RefreshDeadline::Fixed(now + interval.max(standard_interval))
+                };
+                self.next.insert(id.clone(), next);
+            }
             static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let stage = self
@@ -1834,12 +2674,24 @@ impl LocalPlugins {
             let (send_fetch, fetch_report) = std::sync::mpsc::channel();
             #[cfg(windows)]
             let mut fetch = self.source_fetch.get(&id).cloned().unwrap_or_default();
+            #[cfg(windows)]
+            if settings_refresh && cached_source.is_none() {
+                if let Some(minimum) = r.network().and_then(|network| network.min_refresh_seconds) {
+                    fetch.retry_cold_after_save(now, Duration::from_secs(u64::from(minimum)));
+                }
+            }
             let script_logs = self.devtools.logs.clone();
+            #[cfg(windows)]
+            let codex = self.codex_tasks_granted(&id).then(|| self.codex_snapshot.clone());
+            let input_state = r.package.as_ref().filter(|pkg| pkg.manifest.has_capability("input.state"))
+                .and(self.input_state.as_ref()).cloned();
+            let quota_accounts = self.shared_quota(&r);
             let plugin_id = id.clone();
-            let result = std::thread::Builder::new().name("daozai-plugin-read".into()).spawn(move || {
-                let source = match r.source_grant() {
+            let run = move || {
+                let source = match (cached_source, r.source_grant()) {
+                    (Some(source), _) => source,
                     #[cfg(windows)]
-                    Some(SourceGrant::HttpsSources { .. }) => {
+                    (None, Some(SourceGrant::HttpsSources { .. })) => {
                         let package = r.package.as_ref().unwrap();
                         let source = r.network().unwrap().read_sources(
                             &package.manifest.id, &r.values, &worker_cancelled, &mut fetch, interval,
@@ -1848,24 +2700,43 @@ impl LocalPlugins {
                         source
                     }
                     #[cfg(windows)]
-                    Some(grant @ SourceGrant::Https { .. }) => {
-                        let source = fetch.read("", Instant::now(), interval, || r.read_source(grant, &worker_cancelled));
+                    (None, Some(grant @ (SourceGrant::Https { url } | SourceGrant::HttpsPrivate { url, .. }))) => {
+                        let private = match grant { SourceGrant::HttpsPrivate { ip, .. } => Some(*ip), _ => None };
+                        let source = r.network().unwrap().read_single(
+                            &plugin_id, url, private, &worker_cancelled, &mut fetch, interval,
+                        );
                         let _ = send_fetch.send(fetch);
                         source
                     }
-                    Some(grant) => match r.read_source(grant, &worker_cancelled) {
+                    #[cfg(windows)]
+                    (None, Some(SourceGrant::HttpsPost { .. })) => SourceInput::Ready { text: String::new() },
+                    #[cfg(windows)]
+                    (None, Some(SourceGrant::LoopbackActions { url, bearer, .. })) => {
+                        let result = loopback_secret(&plugin_id, *bearer)
+                            .and_then(|token| source_read::read_http(url, token.as_deref(), &worker_cancelled));
+                        match result {
+                            Ok(text) => SourceInput::Ready { text },
+                            Err(_) => SourceInput::Offline,
+                        }
+                    }
+                    (None, Some(grant)) => match grant.read(&worker_cancelled) {
                         Ok(text) => SourceInput::Ready { text },
                         Err(_) => SourceInput::Offline,
                     },
-                    None => SourceInput::Unconfigured,
+                    (None, None) => SourceInput::Unconfigured,
                 };
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err("读取已取消".into());
                 }
+                #[cfg(windows)]
+                if matches!(&call, Call::Selection { started, .. } if started.elapsed() >= plugin_selection::MAX_AGE) {
+                    worker_cancelled.store(true, Ordering::Release);
+                    return Err("划词事件已过期".into());
+                }
                 let package = r.package.as_ref().unwrap();
                 if matches!(&call, Call::Refresh)
                     && package.manifest.is_status_page()
-                    && matches!(&source, SourceInput::Offline)
+                    && matches!(&source, SourceInput::Offline | SourceInput::OfflineWithReason { .. })
                 {
                     return Ok(Rendered::StatusOffline);
                 }
@@ -1874,8 +2745,16 @@ impl LocalPlugins {
                 let status_offline = package.manifest.is_status_page()
                     && matches!(&source, SourceInput::Multiple(_))
                     && !source.ready();
-                let output = package
-                    .render_input_with(&r.values, &r.storage, &today, source, call, None, &mut logs);
+                #[cfg(windows)]
+                let codex_input = codex.as_ref().map(serde_json::to_value).transpose().map_err(|error| error.to_string())?;
+                #[cfg(not(windows))]
+                let codex_input: Option<Value> = None;
+                #[cfg(windows)]
+                let write_action_id = call.write_action_id().map(str::to_owned);
+                let output = package.render_input_with_context(
+                    &r.values, &r.storage, &today, source.clone(), call, None, codex_input.as_ref(), worker_entry.as_ref(), input_state.as_ref(),
+                    quota_accounts.clone(), Some(&r.launch_apps), &mut logs,
+                );
                 if worker_cancelled.load(Ordering::Acquire) {
                     return Err("读取已取消".into());
                 }
@@ -1886,9 +2765,28 @@ impl LocalPlugins {
                             logs.push(detail);
                         }
                     }
-                    script_logs.append(&plugin_id, logs);
+                    script_logs.append(&plugin_id, std::mem::take(&mut logs));
                 }
                 let (output, _) = output.map_err(|error| error.to_string())?;
+                #[cfg(windows)]
+                let output = if output.request.is_some() || output.https_post.is_some() {
+                    let id = write_action_id.ok_or("网络提交需要用户点击")?;
+                    let response = match (r.source_grant(), &output.request, &output.https_post) {
+                        (Some(SourceGrant::LoopbackActions { url, sources, bearer }), Some(request), None) if source.ready() =>
+                            loopback_secret(&plugin_id, *bearer).and_then(|token|
+                                source_write::execute(&plugin_id, url, sources, token.as_deref(), request, &worker_cancelled)),
+                        (Some(grant @ SourceGrant::HttpsPost { .. }), None, Some(body)) =>
+                            r.network().unwrap().post(&plugin_id, grant, body, &worker_cancelled),
+                        _ => return Err("请先授权网络提交并连接数据源".into()),
+                    };
+                    let call = Call::WriteResult { id, result: response.unwrap_or_else(|err| json!({"error":err.to_string()})) };
+                    let result = package.render_input_with_context(
+                        &r.values, &output.storage, &today, source, call, None, codex_input.as_ref(),
+                        worker_entry.as_ref(), input_state.as_ref(), quota_accounts, Some(&r.launch_apps), &mut logs,
+                    ).map(|(output, _)| output).map_err(|e| e.to_string());
+                    if !r.from_market { script_logs.append(&plugin_id, logs); }
+                    result?
+                } else { output };
                 #[cfg(windows)]
                 if status_offline {
                     return Ok(Rendered::StatusOffline);
@@ -1902,20 +2800,45 @@ impl LocalPlugins {
                     None
                 };
                 Ok(Rendered::Output(output, staged))
+            };
+            let (completed, result) = std::sync::mpsc::channel();
+            let repaint = self.interactions.action_repaint.clone().filter(|_| is_action);
+            let worker = std::thread::Builder::new().name("daozai-plugin-read".into()).spawn(move || {
+                let _ = completed.send(run());
+                if let Some(ctx) = repaint { ctx.request_repaint(); }
             });
-            match result {
-                Ok(result) => {
+            match worker {
+                Ok(_worker) => {
                     self.jobs.insert(id, Job {
                         cancelled,
                         reading_source,
+                        action,
+                        #[cfg(windows)]
+                        requires_visible_action,
+                        is_refresh,
+                        background_refresh,
+                        pinned_entry,
+                        settings_refresh,
+                        keyboard_event,
                         #[cfg(windows)]
                         fetch: fetch_report,
+                        #[cfg(test)]
+                        worker: _worker,
                         result,
                     });
                 }
                 Err(_) => {
-                    self.status.remove(&id);
-                    self.errors.insert(id, "暂时无法启动插件刷新，请稍后重试".into());
+                    if let Some(next) = self.next.get_mut(&id) {
+                        next.record_result(false);
+                    }
+                    let message = if is_action {
+                        self.interactions.finish_pinned_action(&id, false);
+                        "暂时无法启动插件操作，请稍后重试"
+                    } else {
+                        self.status.remove(&id);
+                        "暂时无法启动插件刷新，请稍后重试"
+                    };
+                    self.errors.insert(id, message.into());
                 }
             }
         }
@@ -1938,6 +2861,8 @@ impl LocalPlugins {
                 job.cancelled.store(true, Ordering::Release);
             }
             self.next.remove(&id);
+            #[cfg(windows)]
+            self.device_use.forget(&id);
         }
     }
 
@@ -1957,17 +2882,34 @@ impl LocalPlugins {
     }
 
     pub(crate) fn status_page_preferences(&self) -> impl Iterator<Item = (&str, &str, bool, bool)> {
-        self.records.iter().filter_map(|(id, record)| {
-            let package = record
-                .package
-                .as_ref()
-                .filter(|package| package.manifest.is_status_page())?;
+        self.status_page_preferences_for(false)
+    }
+
+    pub(crate) fn independent_status_page_preferences(&self) -> impl Iterator<Item = (&str, &str, bool, bool)> {
+        self.status_page_preferences_for(true)
+    }
+
+    fn status_page_preferences_for(&self, independent_only: bool) -> impl Iterator<Item = (&str, &str, bool, bool)> {
+        self.records.iter().filter_map(move |(id, record)| {
+            let manifest = &record.package.as_ref()?.manifest;
+            if !manifest.is_status_page() || (independent_only && manifest.owner != "status") {
+                return None;
+            }
             Some((
                 id.as_str(),
-                package.manifest.name.as_str(),
+                manifest.name.as_str(),
                 record.enabled,
-                !record.status_page_disabled,
+                self.status_page_owner_enabled(record, manifest),
             ))
+        })
+    }
+
+    fn status_page_owner_enabled(&self, record: &Record, manifest: &Manifest) -> bool {
+        if manifest.owner == "status" {
+            return !record.status_page_disabled;
+        }
+        capabilities::SCRIPT_OWNERS.iter().any(|(owner, surfaces)| {
+            *owner == manifest.owner.as_str() && surfaces.iter().any(|surface| self.live.contains(surface))
         })
     }
 
@@ -2011,24 +2953,29 @@ impl LocalPlugins {
         let record = self
             .records
             .get(id)
-            .filter(|record| record.enabled && !record.status_page_disabled)?;
+            .filter(|record| record.enabled)?;
         let package = record
             .package
             .as_ref()
             .filter(|package| package.manifest.is_status_page())?;
+        if !self.status_page_owner_enabled(record, &package.manifest) {
+            return None;
+        }
         let (snapshot, health) = match self.status.get(id) {
             Some(Ok((_, snapshot))) if snapshot.fresh_at(chrono::Utc::now().timestamp()) => {
                 (Some(snapshot), StatusHealth::Ready)
             }
             Some(Ok(_)) => (None, StatusHealth::Stale),
             Some(Err(health)) => (None, *health),
-            None if record.source_kind().is_some() && record.source_grant().is_none() => {
+            None if package.manifest.requires_read_source() && record.source_grant().is_none() => {
                 (None, StatusHealth::Unconfigured)
             }
             None if self.errors.get(id).is_some_and(|error| error.starts_with("插件画面有误")) => {
                 (None, StatusHealth::CanvasInvalid)
             }
-            None if self.errors.contains_key(id) => (None, StatusHealth::Invalid),
+            None if self.errors.get(id).is_some_and(|error| error != devtools::SCRIPT_TIMEOUT) => {
+                (None, StatusHealth::Invalid)
+            }
             None => (None, StatusHealth::Waiting),
         };
         Some((package.manifest.name.as_str(), snapshot, health))

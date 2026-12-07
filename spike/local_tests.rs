@@ -1,4 +1,82 @@
 use super::*;
+
+#[cfg(windows)]
+#[test]
+fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result<()> {
+    use plugin_selection::{Shortcut, MAX_AGE};
+
+    let root = std::env::temp_dir().join(format!(
+        "daozai-selection-grant-{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos(),
+    ));
+    let installed = root.join("installed");
+    let mut host = LocalPlugins::open(installed.clone());
+    let id = "example.selected";
+    let other = "example.other";
+    for id in [id, other] {
+        let dir = root.join(id);
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+        fs::write(dir.join("main.js"), r#"
+            function refresh() { return {status: {state: "idle", label: "Selection"}}; }
+            function event(i) {
+                const result = refresh();
+                if (i.event.name === "selection.triggered") result.status.summary = i.event.text;
+                return result;
+            }
+        "#)?;
+        let path = dir.join("plugin.json");
+        let manifest = json!({
+            "id": id, "name": "Selection", "author": "Example", "version": "1.0.0",
+            "api": 1, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+            "owner": "status", "capabilities": ["status.page", "event", "selection.read"],
+            "events": ["selection.triggered"], "dataVersion": 1, "permissions": {}, "settings": [],
+        });
+        let mut invalid = manifest.clone();
+        invalid["capabilities"] = json!(["status.page", "event"]);
+        assert!(Manifest::decode(&invalid.to_string()).is_err());
+        fs::write(&path, manifest.to_string())?;
+        host.install(&path)?;
+        host.enable(id, true)?;
+    }
+
+    let text = "selected text";
+    let deliver = |host: &mut LocalPlugins, id: &str, when| {
+        host.deliver_selection(id.to_owned(), when, text.to_owned());
+    };
+    assert_eq!(host.selection_owner(), None);
+    deliver(&mut host, id, Instant::now());
+    assert!(!host.interactions.has_call(id));
+    assert!(!host.queue_host_event(id, EventName::SelectionTriggered, json!({"text": text})));
+    host.set_selection_shortcut(id, Some(Shortcut::CtrlAltT))?;
+    assert!(host.set_selection_shortcut(other, Some(Shortcut::CtrlTab)).is_err());
+    assert_eq!(LocalPlugins::open(installed).selection_owner(), Some((id.into(), Shortcut::CtrlAltT)));
+    deliver(&mut host, other, Instant::now());
+    deliver(&mut host, id, Instant::now() - MAX_AGE);
+    assert!(!host.interactions.has_call(other));
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    settle(&mut host, "2026-12-04");
+    assert_eq!(host.status_page(id).and_then(|(_, page, _)| page?.summary.as_deref()), Some(text));
+    assert_eq!(host.status_page(other).and_then(|(_, page, _)| page?.summary.as_deref()), None);
+    assert!(!host.interactions.has_call(id));
+
+    deliver(&mut host, id, Instant::now());
+    host.poll_selection(&eframe::egui::Context::default(), false);
+    assert!(!host.interactions.has_call(id));
+    deliver(&mut host, id, Instant::now());
+    host.enable(id, false)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    host.enable(id, true)?;
+    deliver(&mut host, id, Instant::now());
+    host.set_selection_shortcut(id, None)?;
+    assert!(!host.interactions.has_call(id));
+    assert_eq!(host.selection_owner(), None);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
 fn settle(host: &mut LocalPlugins, today: &str) {
     let end = Instant::now() + Duration::from_secs(5);
     loop {
@@ -541,7 +619,12 @@ mod test_market {
         let fixture = Fixture::new()?;
         fixture.publish("1.0.0", false)?;
         let mut first: Value = serde_json::from_slice(&fs::read(&fixture.index)?)?;
-        let avatar_name = "avatar-author.png";
+        let mut avatar = Cursor::new(Vec::new());
+        image::RgbaImage::new(1, 1).write_to(&mut avatar, image::ImageFormat::Png)?;
+        let avatar = avatar.into_inner();
+        let digest = ring::digest::digest(&ring::digest::SHA256, &avatar);
+        let hash: String = digest.as_ref().iter().map(|byte| format!("{byte:02x}")).collect();
+        let avatar_name = format!("avatar-{hash}.png");
         first["plugins"][0]["presentation"] = json!({
             "official": true,
             "sample": true,
@@ -549,9 +632,6 @@ mod test_market {
             "author_avatar": avatar_name
         });
         let first = serde_json::to_vec(&first)?;
-        let mut avatar = Cursor::new(Vec::new());
-        image::RgbaImage::new(1, 1).write_to(&mut avatar, image::ImageFormat::Png)?;
-        let avatar = avatar.into_inner();
         let first_name = format!("plugin-{ID}-1.0.0.zip");
         let first_zip = fs::read(fixture.index.with_file_name(&first_name))?;
         fixture.publish("1.1.0", false)?;
@@ -568,7 +648,7 @@ mod test_market {
         ))?;
         let replies = [
             ("catalog.json", first, false),
-            (avatar_name, avatar.clone(), false),
+            (avatar_name.as_str(), avatar.clone(), false),
             (first_name.as_str(), first_zip.clone(), false),
             (first_name.as_str(), first_zip, false),
             ("catalog.json", second.clone(), false),
@@ -629,6 +709,7 @@ mod test_market {
         settle_market(&mut host);
         let remote = host.market_catalog(true).unwrap();
         assert_eq!(remote.entries[0].version, "1.0.0");
+        assert!(host.unread_market_listings().next().is_none());
         assert_eq!(
             host.market_catalog(false).unwrap().entries[0].version,
             "1.1.0"
@@ -653,6 +734,26 @@ mod test_market {
             Some(Ok(_))
         ));
         assert_eq!(host.official_cover_is_material(&remote.entries[0]), Some(false));
+        // Freshly reopened client must not send a second request for the index,
+        // avatar or cover. The mock server's next request is reserved for install.
+        let mut reopened = LocalPlugins::open(storage.clone());
+        reopened.set_official_test_index(index_url.clone());
+        reopened.ensure_official_catalog();
+        assert!(!reopened.market_view_syncing(market_state::MarketView::Online));
+        let cached = reopened.market_catalog(true).unwrap();
+        assert!(reopened.official_avatar(&cached, &cached.entries[0]).is_none());
+        settle_market(&mut reopened);
+        assert_eq!(
+            reopened.official_avatar(&cached, &cached.entries[0]).unwrap().unwrap().bytes(),
+            avatar.as_slice()
+        );
+        assert!(reopened.official_cover(&cached, &cached.entries[0]).is_none());
+        settle_market(&mut reopened);
+        assert!(matches!(
+            reopened.official_cover(&cached, &cached.entries[0]),
+            Some(Ok(_))
+        ));
+        assert_eq!(reopened.official_cover_is_material(&cached.entries[0]), Some(false));
         host.market_action(true, ID)?;
         settle_market(&mut host);
         assert!(host.records[ID].official_market);
@@ -665,9 +766,10 @@ mod test_market {
         host.save(ID, values.clone())?;
         let installed = fs::read(host.path(ID))?;
 
-        host.refresh_official_catalog();
+        host.load_market_view(market_state::MarketView::Online, true)?;
         settle_market(&mut host);
         let remote = host.market_catalog(true).unwrap();
+        assert!(host.unread_market_listings().next().is_none());
         assert_eq!(
             host.market_status(&remote, &remote.entries[0]),
             MarketStatus::Update
@@ -688,17 +790,17 @@ mod test_market {
         let mut host = LocalPlugins::open(storage);
         host.set_official_test_index(index_url);
         host.ensure_official_catalog();
-        assert!(!host.official_catalog_busy());
-        assert!(host.official_catalog_error().is_none());
+        assert!(!host.market_view_syncing(market_state::MarketView::Online));
+        assert!(host.market_view_error(market_state::MarketView::Online).is_none());
         assert_eq!(
             host.market_catalog(true).unwrap().entries[0].version,
             "1.1.0"
         );
-        host.refresh_official_catalog();
+        host.load_market_view(market_state::MarketView::Online, true)?;
         settle_market(&mut host);
         let remote = host.market_catalog(true).unwrap();
         assert!(host
-            .official_catalog_error()
+            .market_view_error(market_state::MarketView::Online)
             .unwrap()
             .contains("非预期跳转"));
         assert_eq!(remote.entries[0].version, "1.1.0");
@@ -851,11 +953,11 @@ fn deadline_work_never_blocks_frames_or_starts_twice() -> Result<()> {
     host.enable(id, true)?;
     let start = Instant::now();
     host.tick(true, true, "2026-11-19");
-    let worker = host.jobs[id].result.thread().id();
+    let worker = host.jobs[id].worker.thread().id();
     assert_ne!(worker, std::thread::current().id());
     for _ in 0..10 {
         host.tick(true, true, "2026-11-19");
-        assert_eq!(host.jobs[id].result.thread().id(), worker);
+        assert_eq!(host.jobs[id].worker.thread().id(), worker);
     }
     assert!(
         start.elapsed() < Duration::from_millis(25),
@@ -1092,7 +1194,7 @@ mod material_tests {
             .to_string()
             .contains("需要更新岛仔"));
 
-        future["api"] = json!(2);
+        future["api"] = json!(API_VERSION + 1);
         fs::write(&path, serde_json::to_vec(&future)?)?;
         assert!(host
             .install(&path)
@@ -1265,4 +1367,69 @@ mod material_tests {
         fs::remove_dir_all(root)?;
         Ok(())
     }
+}
+
+#[test]
+fn mail_view_is_code_free_scoped_and_follows_activation() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("daozai-mail-view-{}-{}",
+        std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos()));
+    fs::create_dir_all(&root)?;
+    let mut host = LocalPlugins::open(root.join("installed"));
+    let make = |id: &str| -> Result<PathBuf> {
+        let dir = root.join(id);
+        fs::create_dir(&dir)?;
+        fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+        fs::write(dir.join("mail-view.json"), r#"{"version":1,"showUnread":true,"startDateSetting":"since"}"#)?;
+        let path = dir.join("plugin.json");
+        fs::write(&path, json!({
+            "id":id, "name":"邮箱视图", "author":"测试", "version":"1.0.0",
+            "api":1, "runtime":"assets", "entry":"mail-view.json", "cover":COVER_FILE,
+            "owner":"mail", "capabilities":["mail.view","settings"], "dataVersion":1,
+            "permissions":{}, "settings":[{
+                "key":"since","label":"日期","type":"date","default":"0001-01-01"
+            }]
+        }).to_string())?;
+        Ok(path)
+    };
+    let first = make("example.mail-first")?;
+    let second = make("example.mail-second")?;
+    let manifest: Value = serde_json::from_slice(&fs::read(&first)?)?;
+    for (key, val) in [
+        ("permissions", json!({"source.read":"https"})),
+        ("owner", json!("status")),
+        ("capabilities", json!(["mail.view","action"])),
+        ("runtime", json!("js")),
+    ] {
+        let mut test = manifest.clone();
+        test[key] = val;
+        assert!(Manifest::decode(&test.to_string()).is_err());
+    }
+    let pkg = Package::read(&first)?;
+    assert!(pkg.mail_view(&Values::new())?.start_date.is_none());
+    let view = pkg.mail_view(&Values::from([("since".into(), "2026-11-28".into())]))?;
+    assert_eq!(view.start_date, chrono::NaiveDate::from_ymd_opt(2026, 11, 28));
+    let entry = first.with_file_name("mail-view.json");
+    let original = fs::read(&entry)?;
+    for raw in [
+        r#"{"version":1,"showUnread":true,"command":"readAll"}"#,
+        r#"{"version":1,"showUnread":true,"startDateSetting":"not-declared"}"#,
+        r#"{"version":2,"showUnread":true}"#,
+    ] {
+        fs::write(&entry, raw)?;
+        assert!(Package::read(&first).is_err());
+    }
+    fs::write(&entry, original)?;
+    host.install(&first)?;
+    host.install(&second)?;
+    host.enable("example.mail-first", true)?;
+    assert_eq!(host.active_mail_view().unwrap().0, "example.mail-first");
+    assert!(host.enable("example.mail-second", true).is_err());
+    host.enable("example.mail-first", false)?;
+    assert!(host.active_mail_view().is_none());
+    host.enable("example.mail-second", true)?;
+    assert_eq!(host.active_mail_view().unwrap().0, "example.mail-second");
+    host.uninstall("example.mail-second", false)?;
+    assert!(host.active_mail_view().is_none());
+    fs::remove_dir_all(root)?;
+    Ok(())
 }

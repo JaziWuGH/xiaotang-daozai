@@ -37,18 +37,49 @@ pub fn default_cities() -> Vec<(String, String)> {
     ]
 }
 
+/// 英文界面的时区名。
+const PRESETS_EN: &[(&str, &str)] = &[
+    ("", "System"),
+    ("Asia/Shanghai", "Beijing / Shanghai"),
+    ("Asia/Hong_Kong", "Hong Kong, China"),
+    ("Asia/Taipei", "Taipei, China"),
+    ("Asia/Tokyo", "Tokyo"),
+    ("Asia/Seoul", "Seoul"),
+    ("Asia/Singapore", "Singapore"),
+    ("Asia/Dubai", "Dubai"),
+    ("Europe/London", "London"),
+    ("Europe/Paris", "Paris"),
+    ("America/New_York", "New York"),
+    ("America/Los_Angeles", "Los Angeles"),
+    ("Australia/Sydney", "Sydney"),
+    ("Etc/UTC", "UTC"),
+];
+
+/// 当前界面语言下的时区清单（下拉框用）。
+pub fn presets() -> &'static [(&'static str, &'static str)] {
+    if crate::locale::is_english() { PRESETS_EN } else { PRESETS }
+}
+
 pub fn label_of(tz: &str) -> String {
-    PRESETS.iter().find(|(v, _)| *v == tz).map(|(_, l)| l.to_string())
+    presets().iter().find(|(v, _)| *v == tz).map(|(_, l)| l.to_string())
         .unwrap_or_else(|| tz.rsplit('/').next().unwrap_or(tz).to_string())
 }
 
 /// 把墙上时间格式化成顶栏需要的三串：`HH:MM:SS` / `YYYY-MM-DD` / `M月D日 周X`。
 pub fn render(naive: NaiveDateTime) -> (String, String, String) {
     const WEEK: [&str; 7] = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+    const WEEK_EN: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTH_EN: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let weekday = naive.weekday().num_days_from_sunday() as usize;
+    let date = if crate::locale::is_english() {
+        format!("{}, {} {}", WEEK_EN[weekday], MONTH_EN[naive.month0() as usize], naive.day())
+    } else {
+        format!("{}月{}日 {}", naive.month(), naive.day(), WEEK[weekday])
+    };
     (
         format!("{:02}:{:02}:{:02}", naive.hour(), naive.minute(), naive.second()),
         naive.format("%Y-%m-%d").to_string(),
-        format!("{}月{}日 {}", naive.month(), naive.day(), WEEK[naive.weekday().num_days_from_sunday() as usize]),
+        date,
     )
 }
 

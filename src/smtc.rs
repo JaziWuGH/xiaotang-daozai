@@ -184,6 +184,8 @@ struct ArtworkCache {
     #[cfg(windows)]
     kugou:kugou_metadata::Cache,
     #[cfg(windows)]
+    kugou_timeline:KugouTimeline,
+    #[cfg(windows)]
     system:Option<(NowPlaying,std::time::Instant)>,
     #[cfg(windows)]
     manager:Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager>,
@@ -269,38 +271,82 @@ fn decode_artwork(bytes:&[u8])->Option<eframe::egui::ColorImage> {
 }
 
 #[cfg(windows)]
+#[derive(Debug)]
+pub(crate) struct MediaQueryError {
+    stage: &'static str,
+    operation: Option<&'static str>,
+    kind: &'static str,
+    hresult: Option<u32>,
+}
+
+#[cfg(windows)]
+impl MediaQueryError {
+    pub(crate) fn new(stage: &'static str, kind: &'static str) -> Self {
+        Self { stage, operation: None, kind, hresult: None }
+    }
+
+    pub(crate) fn windows(stage: &'static str, error: windows::core::Error) -> Self {
+        Self { hresult: Some(error.code().0 as u32), ..Self::new(stage, "WindowsError") }
+    }
+
+    fn in_operation(self, operation: &'static str) -> Self {
+        Self { operation: Some(operation), ..self }
+    }
+
+    pub(crate) fn json(self) -> serde_json::Value {
+        use serde_json::json;
+        let stage = self.operation.map_or_else(|| self.stage.to_owned(), |operation| format!("{operation}.{}", self.stage));
+        let mut value = json!({"Stage": stage, "Kind": self.kind});
+        if let Some(code) = self.hresult {
+            value["HRESULT"] = json!(format!("0x{code:08X}"));
+        }
+        value
+    }
+}
+
+#[cfg(windows)]
 fn media_result<T:windows::core::RuntimeType+'static>(start:impl FnOnce()->windows::core::Result<windows::Foundation::IAsyncOperation<T>>)->Option<T>{
-    media_result_in(&crate::resources::ASYNC,start)
+    media_result_in(&crate::resources::ASYNC,start).ok()
 }
 
 /// 封面请求单独计数：播放器的封面接口卡住时，最多占满封面自己的名额，不影响歌名、进度和播放控制。
 #[cfg(windows)]
 fn artwork_result<T:windows::core::RuntimeType+'static>(start:impl FnOnce()->windows::core::Result<windows::Foundation::IAsyncOperation<T>>)->Option<T>{
-    media_result_in(&crate::resources::ASYNC_ARTWORK,start)
+    media_result_in(&crate::resources::ASYNC_ARTWORK,start).ok()
 }
 
 #[cfg(windows)]
-fn media_result_in<T:windows::core::RuntimeType+'static>(lane:&'static crate::resources::Lane,start:impl FnOnce()->windows::core::Result<windows::Foundation::IAsyncOperation<T>>)->Option<T>{
+fn media_result_in<T:windows::core::RuntimeType+'static>(lane:&'static crate::resources::Lane,start:impl FnOnce()->windows::core::Result<windows::Foundation::IAsyncOperation<T>>)->Result<T,MediaQueryError>{
     // 必须在创建 WinRT 请求之前占用名额；超时请求保留到确认终止。
     thread_local!{static RETRY_AT:std::cell::Cell<Option<std::time::Instant>>=const{std::cell::Cell::new(None)};}
     let now=std::time::Instant::now();
-    if RETRY_AT.with(|at|at.get().is_some_and(|at|now<at)){return None;}
+    if RETRY_AT.with(|at|at.get().is_some_and(|at|now<at)){return Err(MediaQueryError::new("Start","RetryBackoff"));}
     crate::resources::PENDING.reap(now);
-    let lease=lane.acquire()?;
-    let operation=match start(){Ok(operation)=>operation,Err(_)=>{RETRY_AT.with(|at|at.set(Some(now+Duration::from_secs(2))));return None;}};
+    let lease=lane.acquire().ok_or_else(||MediaQueryError::new("Start","CapacityReached"))?;
+    let operation=start().map_err(|error|{
+        RETRY_AT.with(|at|at.set(Some(now+Duration::from_secs(2))));
+        MediaQueryError::windows("Start",error)
+    })?;
     let start=std::time::Instant::now();
-    while !operation.Status().is_ok_and(|status|status!=windows::Foundation::AsyncStatus::Started){
+    loop {
+        let status=operation.Status();
+        if status.as_ref().is_ok_and(|status|*status!=windows::Foundation::AsyncStatus::Started){break;}
         if start.elapsed()>=Duration::from_millis(500){
             let _=operation.Cancel();
             crate::resources::TIMEOUTS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
             let after=std::time::Instant::now()+Duration::from_secs(30);
             RETRY_AT.with(|at|at.set(Some(after)));
             crate::resources::PENDING.retain(lease,move||operation.Status().is_ok_and(|status|status!=windows::Foundation::AsyncStatus::Started) && operation.Close().is_ok(),after);
-            return None;
+            return Err(match status {
+                Ok(_) => MediaQueryError::new("Status","Timeout"),
+                Err(error) => MediaQueryError::windows("Status",error),
+            });
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    let result=operation.GetResults().ok();let _=operation.Close();result
+    let result=operation.GetResults().map_err(|error|MediaQueryError::windows("GetResults",error));
+    let _=operation.Close();
+    result
 }
 
 #[cfg(windows)]
@@ -517,6 +563,58 @@ fn media_text(value:windows::core::Result<windows::core::HSTRING>)->Option<Strin
 }
 
 #[cfg(windows)]
+#[derive(Default)]
+struct KugouTimeline {
+    track: Option<(String, String)>,
+    system: Option<(Option<u64>, Option<f64>, f64)>,
+    stale_system: Option<(Option<u64>, Option<f64>, f64)>,
+    position: Option<f64>,
+    previous_track: Option<(f64, std::time::Instant)>,
+    accessible: Option<(std::time::Instant, Option<(f64,f64)>)>,
+}
+
+#[cfg(windows)]
+impl KugouTimeline {
+    fn begin(&mut self, title:&str, artist:&str, stamp:Option<u64>, raw:Option<f64>, duration:f64, now:std::time::Instant)->bool {
+        if !self.track.as_ref().is_some_and(|(t,a)|t==title && a==artist) {
+            self.track=Some((title.to_owned(),artist.to_owned()));
+            self.stale_system=self.system;
+            self.accessible=None;
+            self.previous_track=self.position.take().map(|pos|(pos,now));
+        }
+        self.system=Some((stamp,raw,duration));
+        if self.system==self.stale_system {return false;}
+        self.stale_system=None;
+        true
+    }
+
+    fn fallback(&mut self, pos:f64, duration:f64, now:std::time::Instant)->Option<f64> {
+        if !pos.is_finite() || pos<0.0 || (duration>0.0 && pos>duration+1.0) {return None;}
+        if let Some((old,at))=self.previous_track {
+            let elapsed=now.saturating_duration_since(at).as_secs_f64();
+            if pos>2.0 && (old-1.0..=old+elapsed+2.0).contains(&pos) {return None;}
+        }
+        self.previous_track=None;
+        self.position=Some(pos);
+        Some(pos)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn kugou_track_change_rejects_the_previous_timeline_and_accepts_a_new_position() {
+    let now=std::time::Instant::now();
+    let mut clock=KugouTimeline::default();
+    assert!(clock.begin("第一首","歌手",Some(10),Some(58.0),180.0,now));
+    assert_eq!(clock.fallback(58.0,180.0,now),Some(58.0));
+    assert!(!clock.begin("第二首","歌手",Some(10),Some(58.0),180.0,now));
+    assert_eq!(clock.fallback(59.0,220.0,now),None);
+    assert!(!clock.begin("第二首","歌手",Some(10),Some(58.0),180.0,now));
+    assert_eq!(clock.fallback(0.0,220.0,now),Some(0.0));
+    assert!(clock.begin("第二首","歌手",Some(20),Some(1.0),220.0,now));
+}
+
+#[cfg(windows)]
 fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportControlsSession,artwork:&mut ArtworkCache)->Option<NowPlaying>{
     let props=media_result(||session.TryGetMediaPropertiesAsync())?;
     let title = media_text(props.Title())?;
@@ -529,6 +627,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
     let mut duration = 0.0;
     let mut sampled_at=None;
     let mut event_time_ms=None;
+    let mut raw_position=None;
     let mut playback_type=props.PlaybackType().ok().and_then(|kind|kind.Value().ok());
     if let Ok(info) = session.GetPlaybackInfo() {
         let info_type=info.PlaybackType().ok().and_then(|kind|kind.Value().ok());
@@ -543,6 +642,7 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
         sampled_at=Some(std::time::Instant::now());
         if let Ok(p) = tl.Position() {
             position = p.Duration as f64 / 10_000_000.0;
+            raw_position=Some(position);
         }
         // SMTC 只在事件发生时更新 Position；播放中要按 LastUpdatedTime 外推到「现在」。
         if playing {
@@ -568,12 +668,35 @@ fn read_session(session:&windows::Media::Control::GlobalSystemMediaTransportCont
         }
     }
     if source.to_ascii_lowercase().contains("kugou") {
+        let clock=&mut artwork.kugou_timeline;
+        let now=std::time::Instant::now();
+        let fresh=clock.begin(&title,&artist,event_time_ms,raw_position,duration,now);
+        if !fresh {duration=0.0;event_time_ms=None;}
+        has_position=fresh && duration>0.0 && raw_position.is_some_and(|p|
+            (0.0..=duration).contains(&p) && (p>0.0 || event_time_ms.is_some()));
         if let Some((singer,total))=artwork.kugou.get(&title,&artist,duration<=0.0) {
             artist=singer;
             if duration<=0.0{duration=total;}
         }
-        if let Some(current)=netease_timeline::kugou_position(playing) {
-            position=current;sampled_at=Some(std::time::Instant::now());has_position=true;
+        if has_position {
+            position=position.min(duration);
+            clock.position=Some(position);
+            clock.previous_track=None;
+        } else {
+            let accessible=match clock.accessible {
+                Some((at,reading)) if now.saturating_duration_since(at)<Duration::from_secs(if reading.is_some(){1}else{5})=>reading,
+                _=>{
+                    let reading=player_seek::kugou_progress(duration,None);
+                    clock.accessible=Some((now,reading));
+                    reading
+                }
+            };
+            if let Some((_,total))=accessible {duration=total;}
+            let reading=accessible.map(|(pos,_)|pos).or_else(||netease_timeline::kugou_position(playing))
+                .and_then(|pos|clock.fallback(pos,duration,now));
+            position=reading.unwrap_or(0.0);
+            has_position=reading.is_some();
+            sampled_at=reading.map(|_|std::time::Instant::now());
         }
     }
     let mut album=media_text(props.AlbumTitle())?;
@@ -1044,18 +1167,14 @@ pub fn seek(seconds:f64,source:&str)->bool {
     static LOCK:Mutex<()>=Mutex::new(());
     let Ok(_lock)=LOCK.lock()else{return false;};
     if source.eq_ignore_ascii_case("kwmusic.exe"){return kuwo::seek(seconds);}
-    if matches!(source.to_ascii_lowercase().as_str(),"kugou"|"kugou.exe") {
-        let native=kugou_control::seek(seconds);
-        music_log::state("酷狗跳转",if native{"本机接口可用"}else{"本机接口不可用，改用系统跳转"});
-        music_compat::set("KuGou.exe",music_compat::Item::Seek,if native{music_compat::Support::Ok}else{music_compat::Support::Unavailable("本机跳转接口不可用（较旧版本），改用系统跳转".into())});
-        if native{return true;}
-    }
+    let kugou=matches!(source.to_ascii_lowercase().as_str(),"kugou"|"kugou.exe");
     // 网易云不上报系统时间轴（EndTime 恒为 0），SMTC 的定位调用静默无效，
     // 改由原生通道点它的进度条；时长拿不到就用最近一次记录的兜底。
     if source.eq_ignore_ascii_case("cloudmusic.exe") {
         let fallback=KNOWN_DURATION_MS.load(std::sync::atomic::Ordering::Relaxed) as f64/1000.0;
         if netease_playback::seek(seconds,fallback) {return true;}
     }
+
     let _apartment=init_winrt();
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as Manager;
     let session=media_result(Manager::RequestAsync).and_then(|mgr|mgr.GetSessions().ok())
@@ -1072,7 +1191,28 @@ pub fn seek(seconds:f64,source:&str)->bool {
         .and_then(|c|c.IsPlaybackPositionEnabled().ok()).unwrap_or(false);
     let paused_qq=native && session.as_ref().and_then(|s|s.GetPlaybackInfo().ok())
         .and_then(|info|info.PlaybackStatus().ok()).is_some_and(|status|status!=windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-    let accepted=(!native || enabled) && session.as_ref().and_then(|s|media_result(||s.TryChangePlaybackPositionAsync((target*10_000_000.0)as i64)))==Some(true);
+    let accepted=(!(native || kugou) || enabled) && session.as_ref().and_then(|s|media_result(||s.TryChangePlaybackPositionAsync((target*10_000_000.0)as i64)))==Some(true);
+    if kugou {
+        let arrived=|include_ui:bool| {
+            let start=std::time::Instant::now();
+            loop {
+                let reported=timeline().filter(|(_,total)|*total>0.0 && (duration<=0.0 || (*total-duration).abs()<1.5));
+                let elapsed=start.elapsed().as_secs_f64();
+                if reported.is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
+                if include_ui && player_seek::kugou_progress(duration,None).is_some_and(|(pos,_)|seek_arrived(pos,target,elapsed)) {return true;}
+                if start.elapsed()>=Duration::from_millis(650) {return false;}
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let outcome=if accepted && arrived(false) {Some("系统进度已确认")}
+            else if player_seek::kugou_progress(duration,Some(target)).is_some() && arrived(true) {Some("播放器滑块已确认")}
+            else if kugou_control::seek(target) {Some("播放器本机接口已受理")}
+            else {None};
+        music_log::state("酷狗跳转",outcome.unwrap_or("播放器未确认跳转"));
+        music_compat::set("KuGou.exe",music_compat::Item::Seek,if outcome.is_some(){music_compat::Support::Ok}
+            else{music_compat::Support::Unavailable("播放器未确认目标位置".into())});
+        return outcome.is_some();
+    }
     if !native{return accepted;}
     // 依次尝试：系统接口 → QQ 音乐自带的 /seekto 命令 → 点击界面进度条（旧版）。每一级都回读位置确认。
     for stage in 0..3 {
@@ -1165,23 +1305,28 @@ fn seek_confirmation_rejects_unchanged_position_and_accepts_playback_advance(){
 }
 
 #[cfg(windows)]
-struct MediaApartment(Option<windows::Win32::System::Com::CO_MTA_USAGE_COOKIE>);
+struct MediaApartment(windows::Win32::System::Com::CO_MTA_USAGE_COOKIE);
 #[cfg(windows)]
-impl Drop for MediaApartment {fn drop(&mut self){if let Some(cookie)=self.0 {let _=unsafe{windows::Win32::System::Com::CoDecrementMTAUsage(cookie)};}}}
+impl Drop for MediaApartment {fn drop(&mut self){let _=unsafe{windows::Win32::System::Com::CoDecrementMTAUsage(self.0)};}}
 #[cfg(windows)]
-fn init_winrt()->MediaApartment {MediaApartment(unsafe{windows::Win32::System::Com::CoIncrementMTAUsage().ok()})}
+fn try_init_winrt()->windows::core::Result<MediaApartment> {unsafe{windows::Win32::System::Com::CoIncrementMTAUsage()}.map(MediaApartment)}
+#[cfg(windows)]
+fn init_winrt()->Option<MediaApartment> {try_init_winrt().ok()}
 
 #[cfg(windows)]
-pub(crate) fn diagnostic_sessions() -> Option<Vec<serde_json::Value>> {
+pub(crate) fn diagnostic_sessions() -> Result<Vec<serde_json::Value>, MediaQueryError> {
     use windows::Media::{
         Control::{GlobalSystemMediaTransportControlsSessionManager as Manager,
             GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status},
         MediaPlaybackType as Kind,
     };
-    let _apartment = init_winrt();
-    let manager = media_result(Manager::RequestAsync)?;
-    let sessions = manager.GetSessions().ok()?;
-    Some(sessions.into_iter().map(|session| {
+    let _apartment = try_init_winrt().map_err(|error| MediaQueryError::windows("CoIncrementMTAUsage", error))?;
+    let manager = media_result_in(&crate::resources::ASYNC, Manager::RequestAsync)
+        .map_err(|error| error.in_operation("RequestAsync"))?;
+    let sessions = manager.GetSessions().map_err(|error| MediaQueryError::windows("GetSessions", error))?;
+    let count = sessions.Size().map_err(|error| MediaQueryError::windows("GetSessions.Size", error))?;
+    (0..count).map(|index| {
+        let session = sessions.GetAt(index).map_err(|error| MediaQueryError::windows("GetSessions.GetAt", error))?;
         let source = session.SourceAppUserModelId().ok().map(|id| id.to_string());
         let playback = session.GetPlaybackInfo().ok();
         let status = playback.as_ref().and_then(|info| info.PlaybackStatus().ok())
@@ -1203,15 +1348,20 @@ pub(crate) fn diagnostic_sessions() -> Option<Vec<serde_json::Value>> {
             });
         let duration = session.GetTimelineProperties().ok()
             .and_then(|timeline| timeline.EndTime().ok()).is_some_and(|end| end.Duration > 0);
-        let properties = media_result(|| session.TryGetMediaPropertiesAsync());
-        serde_json::json!({
+        let property_query = media_result_in(&crate::resources::ASYNC, || session.TryGetMediaPropertiesAsync());
+        let properties = property_query.as_ref().ok();
+        let mut row = serde_json::json!({
             "Source": source, "Status": status, "Type": kind, "HasDuration": duration,
-            "HasTitle": properties.as_ref().and_then(|p| p.Title().ok()).is_some_and(|s| !s.is_empty()),
-            "HasArtist": properties.as_ref().and_then(|p| p.Artist().ok()).is_some_and(|s| !s.is_empty()),
-            "HasAlbum": properties.as_ref().and_then(|p| p.AlbumTitle().ok()).is_some_and(|s| !s.is_empty()),
+            "HasTitle": properties.and_then(|p| p.Title().ok()).is_some_and(|s| !s.is_empty()),
+            "HasArtist": properties.and_then(|p| p.Artist().ok()).is_some_and(|s| !s.is_empty()),
+            "HasAlbum": properties.and_then(|p| p.AlbumTitle().ok()).is_some_and(|s| !s.is_empty()),
             "HasThumbnail": properties.is_some_and(|p| p.Thumbnail().is_ok()),
-        })
-    }).collect())
+        });
+        if let Err(error) = property_query {
+            row["PropertiesQueryError"] = error.in_operation("TryGetMediaPropertiesAsync").json();
+        }
+        Ok(row)
+    }).collect()
 }
 
 #[cfg(not(windows))]
@@ -1563,6 +1713,20 @@ mod tests {
     fn resource_full_async_budget_prevents_starting_another_operation(){
         let permits:Vec<_>=(0..4).map(|_|crate::resources::ASYNC.acquire().unwrap()).collect();
         assert!(media_result::<bool>(||panic!("配额耗尽时不能创建 WinRT 请求")).is_none());drop(permits);
+    }
+    #[test]
+    #[cfg(windows)]
+    fn diagnostic_media_async_error_keeps_the_operation_and_hresult() {
+        use windows::core::{Error, HRESULT};
+        static TEST_LANE: crate::resources::Lane = crate::resources::Lane::new("test-media-query", 1);
+        let result = media_result_in::<bool>(&TEST_LANE, || Err(Error::from_hresult(HRESULT(0x80070005u32 as i32))));
+        assert_eq!(result.unwrap_err().in_operation("RequestAsync").json(), serde_json::json!({
+            "Stage": "RequestAsync.Start", "Kind": "WindowsError", "HRESULT": "0x80070005"
+        }));
+        let retry = media_result_in::<bool>(&TEST_LANE, || panic!("退避期间不能发起请求"));
+        assert_eq!(retry.unwrap_err().in_operation("RequestAsync").json(), serde_json::json!({
+            "Stage": "RequestAsync.Start", "Kind": "RetryBackoff"
+        }));
     }
     #[test]
     fn resource_reconnections_cannot_accumulate_blocked_artwork_workers(){

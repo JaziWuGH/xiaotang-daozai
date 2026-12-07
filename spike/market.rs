@@ -6,17 +6,19 @@ use super::{
     devtools, fail, valid_id, CoverPng, Manifest, Package, Result, SourceInput, Values, COVER_FILE,
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, Utc};
 use ring::digest::{digest, SHA256};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     cmp::Ordering,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Cursor, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::LazyLock,
     time::{Duration, Instant},
 };
 use url::Url;
@@ -28,37 +30,24 @@ const CANVAS_ZIP_LIMIT: u64 = ZIP_LIMIT + super::canvas_images::IMAGE_LIMIT + 32
 const FONT_ZIP_LIMIT: u64 = super::font_assets::PACKAGE_LIMIT + 32 * 1024;
 const CATALOG_LIMIT: u64 = 64 * 1024;
 const AVATAR_LIMIT: u64 = 64 * 1024;
+const PUBLICATIONS_FILE: &str = "catalog.json.published.json";
 const CATALOG_FORMAT: u32 = 1;
 const GITEE_REPOSITORY: &str = "xiaotangtoken/xiaotang-daozai-plugins";
-pub(super) const IS_PREVIEW_BUILD: bool = option_env!("DAOZAI_TEST_BUILD").is_some();
 
 fn official_index_path(channel: &str) -> String {
     format!("/api/v5/repos/{GITEE_REPOSITORY}/contents/{channel}/catalog.json")
 }
 
-#[cfg(not(test))]
 pub(super) fn official_index_url() -> Result<Url> {
-    let channel = if IS_PREVIEW_BUILD { "preview" } else { "stable" };
-    Ok(Url::parse(&format!(
-        "https://gitee.com{}?ref=master",
-        official_index_path(channel)
-    ))?)
+    let path = official_index_path("stable");
+    Ok(Url::parse(&format!("https://gitee.com{path}?ref=master"))?)
 }
 
-fn allows_market_material(index: Option<&Url>, preview_build: bool, entry: &Entry) -> bool {
+fn allows_market_material(index: Option<&Url>) -> bool {
     index.is_none_or(|index| {
-        if !is_https_host(index, "gitee.com") || index.query() != Some("ref=master") {
-            return false;
-        }
-        if preview_build {
-            return index.path() == official_index_path("preview");
-        }
-        // 正式集市只接受验收过的液态玻璃包。下载后仍须校验实际文件的大小与哈希。
-        index.path() == official_index_path("stable")
-            && entry.id == "cayww.liquid-glass"
-            && entry.version == "1.0.2"
-            && entry.size == 180301
-            && entry.sha256 == "01619b45b3ba6cf0a71c8d952c8a2aada5fad25379ced21e481784d561d197d8"
+        is_https_host(index, "gitee.com")
+            && index.query() == Some("ref=master")
+            && index.path() == official_index_path("stable")
     })
 }
 
@@ -67,6 +56,14 @@ pub(super) fn official_cache_path(dir: &Path, index: &Url) -> PathBuf {
         "official-market-{}.json",
         sha256(index.as_str().as_bytes())
     ))
+}
+
+/// A preview install may move only to the exact official stable catalog.
+pub(super) fn is_legacy_preview_origin(dir: &Path, previous: &Path, current: &Path) -> bool {
+    let Ok(stable) = official_index_url() else { return false };
+    let mut old = stable.clone();
+    old.set_path(&official_index_path("preview"));
+    current == official_cache_path(dir, &stable) && previous == official_cache_path(dir, &old)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -177,11 +174,34 @@ struct CatalogFile {
     plugins: Vec<Entry>,
 }
 
+type Publications = BTreeMap<String, String>;
+
+// 旧索引未记录发布时间，按各频道索引中首次出现的提交时间补齐。
+static MARKET_PUBLICATIONS: LazyLock<BTreeMap<String, Publications>> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("market_publications.json")).expect("内置集市发布时间有效")
+});
+
+fn official_channel(index: &Url) -> Option<&'static str> {
+    if !is_https_host(index, "gitee.com") || index.query() != Some("ref=master") {
+        return None;
+    }
+    ["stable", "preview"]
+        .into_iter()
+        .find(|channel| index.path() == official_index_path(channel))
+}
+
+fn publications_path(catalog: &Path) -> PathBuf {
+    let mut name = catalog.as_os_str().to_owned();
+    name.push(".published.json");
+    PathBuf::from(name)
+}
+
 #[derive(Clone)]
 pub(super) struct Catalog {
     pub(super) path: PathBuf,
     pub(super) entries: Vec<Entry>,
     official_index: Option<Url>,
+    publications: Publications,
 }
 
 impl Catalog {
@@ -198,17 +218,61 @@ impl Catalog {
 
     pub(super) fn sync_official(path: PathBuf, index: Url) -> Result<Self> {
         let bytes = download(&index, CATALOG_LIMIT)?;
-        let catalog = Self::parse(path, Some(index), &bytes)?;
-        crate::model::atomic_write(&catalog.path, &bytes)?;
+        let mut catalog = Self::parse(path, Some(index.clone()), &bytes)?;
+        // Keep the existing cache when the official index has not changed.
+        if !bounded(&catalog.path, CATALOG_LIMIT)
+            .is_ok_and(|cached| cached.as_bytes() == bytes)
+        {
+            crate::model::atomic_write(&catalog.path, &bytes)?;
+        }
+        if official_channel(&index).is_some()
+            && catalog.entries.iter().any(|entry| catalog.published_at(&entry.id).is_none())
+        {
+            let downloaded = download_catalog_asset(&index, PUBLICATIONS_FILE, CATALOG_LIMIT)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Publications>(&bytes).ok());
+            if let Some(publications) = downloaded {
+                for (id, date) in publications {
+                    if catalog.published_at(&id).is_none() && date.parse::<DateTime<Utc>>().is_ok() {
+                        catalog.publications.insert(id, date);
+                    }
+                }
+                if let Ok(bytes) = serde_json::to_vec(&catalog.publications) {
+                    let _ = crate::model::atomic_write(&publications_path(&catalog.path), &bytes);
+                }
+            }
+        }
+        if let Some(path) = catalog.sync_stamp_path() {
+            let _ = crate::model::atomic_write(&path, b"");
+        }
         Ok(catalog)
+    }
+
+    fn sync_stamp_path(&self) -> Option<PathBuf> {
+        self.official_index.as_ref()?;
+        let name = self.path.file_name()?.to_str()?;
+        Some(self.path.with_file_name(format!("{name}.last-sync")))
+    }
+
+    pub(super) fn recently_synced(&self, interval: Duration) -> bool {
+        self.sync_stamp_path()
+            .and_then(|path| fs::symlink_metadata(path).ok())
+            .filter(|info| info.is_file())
+            .and_then(|info| info.modified().ok())
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|elapsed| elapsed < interval)
+    }
+
+    pub(super) fn published_at(&self, id: &str) -> Option<DateTime<Utc>> {
+        self.publications.get(id)?.parse().ok()
     }
 
     pub(super) fn is_official(&self) -> bool {
         self.official_index.is_some()
     }
 
-    pub(super) fn allows_material(&self, entry: &Entry) -> bool {
-        allows_market_material(self.official_index.as_ref(), IS_PREVIEW_BUILD, entry)
+    pub(super) fn allows_material(&self) -> bool {
+        allows_market_material(self.official_index.as_ref())
     }
 
     fn parse(path: PathBuf, official_index: Option<Url>, bytes: &[u8]) -> Result<Self> {
@@ -241,10 +305,20 @@ impl Catalog {
                 return Err(fail("集市目录包含无效或重复的插件条目"));
             }
         }
+        let mut publications: Publications = bounded(&publications_path(&path), CATALOG_LIMIT)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
+        if let Some(channel) = official_index.as_ref().and_then(official_channel) {
+            for (id, date) in &MARKET_PUBLICATIONS[channel] {
+                publications.insert(id.clone(), date.clone());
+            }
+        }
         Ok(Self {
             path,
             entries: file.plugins,
             official_index,
+            publications,
         })
     }
 
@@ -259,7 +333,7 @@ impl Catalog {
         if raw.len() as u64 != entry.size || sha256(&raw) != entry.sha256 {
             return Err(fail("插件包大小或 SHA-256 与集市目录不一致"));
         }
-        let package = decode_zip(&raw, self.allows_material(entry))?;
+        let package = decode_zip(&raw, self.allows_material())?;
         if !entry.matches(&package.manifest) {
             return Err(fail("插件清单与集市目录不一致"));
         }
@@ -284,11 +358,29 @@ impl Catalog {
         CoverPng::decode(bytes).ok()
     }
 
+    pub(super) fn image_cache_prefix(&self) -> Option<String> {
+        self.official_index.as_ref()?;
+        Some(format!("{}.image-v1-", self.path.file_name()?.to_str()?))
+    }
+
+    pub(super) fn image_cache_path(&self, key: &str) -> Option<PathBuf> {
+        if !valid_image_cache_key(key) {
+            return None;
+        }
+        Some(self.path.with_file_name(format!("{}{key}.cache", self.image_cache_prefix()?)))
+    }
+
     pub(super) fn has_image(&self, key: &str) -> bool {
         self.entries
             .iter()
             .any(|entry| entry.sha256 == key || entry.avatar_name() == Some(key))
     }
+}
+
+pub(super) fn valid_image_cache_key(key: &str) -> bool {
+    // 旧目录允许用固定作者名作头像文件名，重启后应重新读取同名的新图。
+    let hash = key.strip_prefix("avatar-").and_then(|name| name.strip_suffix(".png")).unwrap_or(key);
+    hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn download_catalog_asset(index: &Url, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -337,23 +429,26 @@ fn download(url: &Url, limit: u64) -> Result<Vec<u8>> {
         .path()
         .split_once("/contents/")
         .ok_or_else(|| fail("集市下载地址无效"))?;
-    let agent = ureq::AgentBuilder::new()
-        .try_proxy_from_env(url.scheme() == "https")
-        .redirects(0)
+    let builder = if url.scheme() == "https" {
+        crate::updates::http_agent_builder().map_err(|message| fail(&message))?
+    } else {
+        ureq::AgentBuilder::new().try_proxy_from_env(false)
+    };
+    let agent = builder.redirects(0)
         .timeout_connect(Duration::from_secs(6))
         .timeout(Duration::from_secs(15))
         .build();
     let response = match market_request(&agent, url, "application/json").call() {
         Ok(response) => response,
-        Err(ureq::Error::Status(status, response)) => {
-            if gitee_rate_limited(status, response.into_reader()) {
-                if let Some(raw) = gitee_raw_url(url) {
-                    return download_gitee_raw(&agent, &raw, limit);
-                }
+        Err(error) => {
+            let (retry, detail) = market_failure(error);
+            let item = if path.ends_with(".zip") { "插件包" } else if path.ends_with(".json") { "集市目录" } else { "集市资源" };
+            if let Some(raw) = gitee_raw_url(url).filter(|_| retry) {
+                return download_gitee_raw(&agent, &raw, limit)
+                    .map_err(|error| fail(&format!("{item}下载失败（主接口{detail}，备用地址{error}）")));
             }
-            return Err(fail(&format!("集市服务返回 HTTP {status}")));
+            return Err(fail(&format!("{item}下载失败（{detail}）")));
         }
-        Err(_) => return Err(fail("无法连接集市，请检查网络后重试")),
     };
     if response.status() != 200 {
         return Err(fail("集市下载地址发生非预期跳转"));
@@ -373,6 +468,29 @@ fn market_request(agent: &ureq::Agent, url: &Url, accept: &str) -> ureq::Request
         .set("User-Agent", concat!("Daozai/", env!("CARGO_PKG_VERSION")))
         .set("Accept", accept)
         .set("Cache-Control", "no-cache")
+}
+
+fn market_failure(error: ureq::Error) -> (bool, String) {
+    use std::error::Error;
+    use ureq::ErrorKind;
+    match error {
+        ureq::Error::Status(status, response) => {
+            let retry = matches!(status, 502 | 503 | 504) || gitee_rate_limited(status, response.into_reader());
+            (retry, format!("返回 HTTP {status}"))
+        }
+        ureq::Error::Transport(error) => {
+            let timed_out = error.source().and_then(|cause| cause.downcast_ref::<io::Error>())
+                .is_some_and(|cause| matches!(cause.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock));
+            let (retry, message) = match error.kind() {
+                _ if timed_out => (true, "连接超时"),
+                ErrorKind::Dns => (true, "域名解析失败"),
+                ErrorKind::ConnectionFailed | ErrorKind::Io => (true, "网络连接失败"),
+                ErrorKind::InvalidProxyUrl | ErrorKind::ProxyConnect | ErrorKind::ProxyUnauthorized => (false, "代理连接失败，请检查代理设置"),
+                _ => (false, "网络请求失败"),
+            };
+            (retry, message.to_owned())
+        }
+    }
 }
 
 fn gitee_rate_limited(status: u16, body: impl Read) -> bool {
@@ -476,7 +594,7 @@ fn gitee_raw_url(source: &Url) -> Option<Url> {
         .and_then(|name| name.rsplit_once('-'))
         .is_some_and(|(id, version_name)| valid_id(id) && version(version_name).is_some());
     if !matches!(channel, "preview" | "stable")
-        || !(name == "catalog.json" || valid_avatar_name(name) || plugin_zip)
+        || !(matches!(name, "catalog.json" | PUBLICATIONS_FILE) || valid_avatar_name(name) || plugin_zip)
     {
         return None;
     }
@@ -500,10 +618,7 @@ fn download_gitee_raw(agent: &ureq::Agent, raw: &Url, limit: u64) -> Result<Vec<
     let request = |url: &Url| {
         market_request(agent, url, "*/*")
             .call()
-            .map_err(|error| match error {
-                ureq::Error::Status(status, _) => fail(&format!("集市镜像返回 HTTP {status}")),
-                _ => fail("无法连接集市，请检查网络后重试"),
-            })
+            .map_err(|error| fail(&market_failure(error).1))
     };
     let response = request(raw)?;
     let response = if response.status() == 302 {
@@ -566,11 +681,11 @@ fn read_catalog_zip(path: &Path) -> Result<Vec<u8>> {
 
 fn supported(manifest: &Manifest, allow_material: bool) -> Result<()> {
     let material = manifest.is_material() && allow_material;
-    if (manifest.runtime != "js" && !manifest.is_page_shortcuts() && !manifest.is_wireless()
+    if (manifest.runtime != "js" && !manifest.is_page_shortcuts() && !manifest.is_wireless() && !manifest.is_mail_view()
         && manifest.appearance_kind().is_none() && !material)
         || manifest.entry.contains('/')
     {
-        return Err(fail("集市支持入口在包根目录的脚本插件、外观资源包、快捷切换插件和无线设备兼容包"));
+        return Err(fail("集市支持入口在包根目录的脚本插件、外观资源包、快捷切换插件、邮箱视图和无线设备兼容包"));
     }
     Ok(())
 }
@@ -589,15 +704,16 @@ fn decode_zip(raw: &[u8], allow_material: bool) -> Result<Package> {
     }
     let manifest = Manifest::decode(&zip_text(&mut zip, "plugin.json", MANIFEST_LIMIT)?)?;
     supported(&manifest, allow_material)?;
-    let canvas = manifest.has_capability("status.canvas");
+    let canvas = manifest.supports_canvas_images();
     let font = manifest.has_capability("appearance.font");
+    let pet_body = manifest.has_capability("appearance.pet-body");
     if canvas && raw.len() as u64 > CANVAS_ZIP_LIMIT {
         return Err(fail("画布插件 ZIP 超过大小限制"));
     }
     if !canvas && !font && raw.len() as u64 > ZIP_LIMIT {
         return Err(fail("插件 ZIP 超过 832 KiB"));
     }
-    if !canvas && !font && zip.len() != 3 + manifest.data.len() {
+    if !canvas && !font && !pet_body && zip.len() != 3 + manifest.data.len() {
         return Err(fail("插件 ZIP 只能包含清单、入口、封面和声明的数据文件"));
     }
     let mut images = Vec::new();
@@ -618,6 +734,11 @@ fn decode_zip(raw: &[u8], allow_material: bool) -> Result<Package> {
     })?;
     let mut package = Package::from_entry(manifest, source, cover)?;
     package.data = data;
+    package.settings_info_rows()?;
+    package.read_pet_body(|name, limit| zip_bytes(&mut zip, name, limit))?;
+    if pet_body && zip.len() != 3 + package.pet_body_images.len() {
+        return Err(fail("吉祥物 ZIP 包含未声明的文件"));
+    }
     package.canvas_images = super::canvas_images::decode_all(images, |name, remaining| {
         zip_bytes(&mut zip, name, remaining)
     })?;
@@ -672,6 +793,7 @@ fn smoke(package: &Package) -> Result<()> {
     if package.manifest.runtime != "js" {
         return Ok(());
     }
+    package.check_file_drop_entry()?;
     let values: Values = package
         .manifest
         .settings
@@ -728,6 +850,8 @@ pub(super) fn test_project(path: &Path, mock_path: Option<&Path>) -> Result<Stri
             .map_err(|error| fail(&format!("{}：{error}\n{report}", path.display())))?;
         return Ok(heading);
     }
+    package.check_file_drop_entry()
+        .map_err(|error| fail(&format!("{}：{error}\n{report}", path.display())))?;
     let mut mock = mock_path
         .map(|path| serde_json::from_str::<devtools::MockInput>(&bounded(path, 2 * 1024 * 1024)?)
             .map_err(|error| fail(&format!("模拟输入 {} 无效：{error}", path.display()))))
@@ -880,7 +1004,7 @@ fn move_new(tmp: &Path, path: &Path) -> io::Result<()> {
     })
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let path = target_path(path)?;
     let (tmp, mut file) = loop {
         let tmp = temporary_sibling(&path);
@@ -969,6 +1093,12 @@ pub(super) fn pack(manifest_path: &Path, output: &Path) -> Result<()> {
         zip.start_file(name, options)?;
         zip.write_all(font.bytes())?;
     }
+    if let Some(super::appearance_assets::Pack::PetBody(body)) = package.appearance.get() {
+        for (name, bytes) in body.files() {
+            zip.start_file(name, options)?;
+            zip.write_all(bytes)?;
+        }
+    }
     let raw = zip.finish()?.into_inner();
     decode_zip(&raw, true)?;
     write_new(output, &raw)
@@ -999,14 +1129,17 @@ pub(super) fn submit(input: &Path, path: &Path) -> Result<()> {
     let path = target_path(path)?;
     // 操作系统在作者进程退出时释放锁，目录里的版本更新串行提交。
     let _lock = lock_catalog(&path)?;
-    let mut plugins = match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.is_file() => Catalog::open(&path)?.entries,
+    let (mut plugins, mut publications) = match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() => {
+            let catalog = Catalog::open(&path)?;
+            (catalog.entries, catalog.publications)
+        }
         Ok(_) => return Err(fail("测试集市目录必须是普通文件")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (Vec::new(), Publications::new()),
         Err(error) => return Err(error.into()),
     };
     let zip_path = entry.path_in(&path);
-    if let Some(old) = plugins.iter_mut().find(|old| old.id == entry.id) {
+    let first_publication = if let Some(old) = plugins.iter_mut().find(|old| old.id == entry.id) {
         if compare_versions(&entry.version, &old.version) != Some(Ordering::Greater) {
             return Err(fail("提交版本必须高于测试集市已有版本"));
         }
@@ -1019,9 +1152,12 @@ pub(super) fn submit(input: &Path, path: &Path) -> Result<()> {
         }
         entry.revoked = std::mem::take(&mut old.revoked);
         *old = entry;
+        None
     } else {
+        let id = entry.id.clone();
         plugins.push(entry);
-    }
+        Some(id)
+    };
     plugins.sort_by(|left, right| left.id.cmp(&right.id));
     let catalog = serde_json::to_vec_pretty(&CatalogFile {
         format: CATALOG_FORMAT,
@@ -1041,7 +1177,16 @@ pub(super) fn submit(input: &Path, path: &Path) -> Result<()> {
         }
         Err(error) => return Err(fail(&format!("无法保存不可覆盖的版本 ZIP：{error}"))),
     };
-    if let Err(error) = crate::model::atomic_write(&path, &catalog) {
+    let save = || -> Result<()> {
+        if let Some(id) = first_publication {
+            publications.insert(id, Utc::now().to_rfc3339());
+            let data = serde_json::to_vec_pretty(&publications)?;
+            crate::model::atomic_write(&publications_path(&path), &data)?;
+        }
+        crate::model::atomic_write(&path, &catalog)?;
+        Ok(())
+    };
+    if let Err(error) = save() {
         if created {
             let _ = fs::remove_file(&zip_path);
         }

@@ -130,6 +130,11 @@ pub(crate) fn valid_image_path(path: &str) -> bool {
         })
 }
 
+pub(crate) fn app_image_key(path: &str) -> Option<&str> {
+    let key = path.strip_prefix("app:")?;
+    (key.len() == 32 && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(key)
+}
+
 fn valid_name(name: &str) -> bool {
     !name.trim().is_empty() && !name.chars().any(char::is_control)
 }
@@ -705,7 +710,7 @@ impl Budget<'_> {
         if let Some(image) = raw.image.take() {
             let rect = raw.rect.take().ok_or("画布图片缺少 rect")?;
             self.bounds(&rect)?;
-            if !valid_image_path(&image) {
+            if !valid_image_path(&image) && app_image_key(&image).is_none() {
                 return Err(format!("画布图片须为包内 PNG 或 SVG（{image}）"));
             }
             return Ok(Kind::Image {
@@ -895,6 +900,11 @@ impl Budget<'_> {
             }
             if let Some(fill) = &hover.fill {
                 self.color(fill)?;
+            }
+            if !hover.details.is_empty() && (hover.hint.is_some() || raw.hit.is_none() || hover.details.len() > 10
+                || hover.details.iter().any(|line| !crate::plugin_status::valid_text(line, 96)))
+            {
+                return Err("画布悬停详情需要可聚焦的点击区域及 1 至 10 行有效文字".into());
             }
             if let Some(hint) = &hover.hint {
                 if !crate::plugin_status::valid_text(hint, 40) {

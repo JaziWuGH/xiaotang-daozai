@@ -21,13 +21,14 @@ use windows::{
         System::{
             JobObjects::{
                 CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
-                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             },
             Pipes::CreatePipe,
             Threading::{
                 CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
                 InitializeProcThreadAttributeList, UpdateProcThreadAttribute, WaitForSingleObject,
-                CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+                CREATE_UNICODE_ENVIRONMENT, DETACHED_PROCESS, EXTENDED_STARTUPINFO_PRESENT,
                 LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
                 PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
                 STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
@@ -252,7 +253,10 @@ fn start(
 ) -> windows::core::Result<(OwnedHandle, OwnedHandle, File, File)> {
     let job = unsafe { OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0) };
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // 仅允许 CLI 单进程运行，阻止其在 DETACHED_PROCESS 下派生的 MCP 等控制台孙进程弹出终端窗口。
+    limits.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+    limits.BasicLimitInformation.ActiveProcessLimit = 1;
     unsafe {
         SetInformationJobObject(
             handle(&job),
@@ -336,7 +340,8 @@ fn start(
             None,
             None,
             true,
-            EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+            // 隐藏的控制台仍可打开 CONIN$，CLI 会据此发起交互登录。
+            EXTENDED_STARTUPINFO_PRESENT | DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT,
             Some(environment.as_ptr().cast()),
             PCWSTR(directory.as_ptr()),
             &startup.StartupInfo,
@@ -353,10 +358,22 @@ fn start(
 }
 
 fn child_environment() -> Vec<u16> {
-    let mut entries: Vec<_> = env::vars_os()
-        .filter(|(key, _)| !key.eq_ignore_ascii_case(UPDATE_KEY))
-        .collect();
-    // 每次查询沿用当前环境，只关闭本次官方 CLI 进程的自动更新。
+    child_environment_with(env::vars_os().collect(), crate::quota::system_proxy)
+}
+
+fn child_environment_with(
+    mut entries: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    system_proxy: impl FnOnce() -> Option<String>,
+) -> Vec<u16> {
+    let explicit = entries.iter().any(|(key, value)| !value.is_empty()
+        && ["HTTPS_PROXY", "ALL_PROXY", "HTTP_PROXY"].iter().any(|name| key.eq_ignore_ascii_case(*name)));
+    if !explicit {
+        if let Some(proxy) = system_proxy() {
+            entries.retain(|(key, _)| !key.eq_ignore_ascii_case("HTTPS_PROXY"));
+            entries.push(("HTTPS_PROXY".into(), proxy.into()));
+        }
+    }
+    entries.retain(|(key, _)| !key.eq_ignore_ascii_case(UPDATE_KEY));
     entries.push((UPDATE_KEY.into(), "true".into()));
     entries.sort_unstable_by_key(|(key, _)| key.to_string_lossy().to_uppercase());
     entries
@@ -422,6 +439,91 @@ fn run(exe: &Path, arguments: &str, dir: &Path, timeout: Duration) -> Result<Out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quota_child_inherits_manual_proxy_without_overriding_explicit_settings() {
+        let block = |items: &[(&str, &str)]| {
+            let vars = items.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect();
+            let block = child_environment_with(vars, || Some("http://system.test:3128".into()));
+            String::from_utf16(&block).unwrap().split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert!(block(&[]).contains(&"HTTPS_PROXY=http://system.test:3128".to_owned()));
+        for key in ["https_proxy", "ALL_PROXY", "HTTP_PROXY"] {
+            let explicit = block(&[(key, "http://explicit.test:3128")]);
+            assert!(explicit.contains(&format!("{key}=http://explicit.test:3128")));
+            assert!(!explicit.iter().any(|item| item.contains("system.test")));
+        }
+        let empty = block(&[("https_proxy", ""), ("NO_PROXY", "localhost")]);
+        assert_eq!(empty.iter().filter(|v| v.to_ascii_uppercase().starts_with("HTTPS_PROXY=")).count(), 1);
+        assert!(empty.contains(&"NO_PROXY=localhost".into()));
+    }
+
+    #[test]
+    fn quota_process_has_no_console() {
+        let exe = env::current_exe().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let args = format!("--exact {module}::quota_no_console_fixture --ignored");
+        let output = run(&exe, &args, exe.parent().unwrap(), Duration::from_secs(5))
+            .ok()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.code, 0, "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "供额度子进程测试启动"]
+    fn quota_no_console_fixture() {
+        use windows::{
+            core::w,
+            Win32::{
+                Foundation::{GENERIC_READ, GENERIC_WRITE},
+                Storage::FileSystem::{
+                    CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ,
+                    FILE_SHARE_WRITE, FILE_TYPE_PIPE, OPEN_EXISTING,
+                },
+            },
+        };
+
+        let stdin = HANDLE(io::stdin().as_raw_handle());
+        assert_eq!(unsafe { GetFileType(stdin) }, FILE_TYPE_PIPE);
+        let console_input = unsafe {
+            CreateFileW(
+                w!("CONIN$"),
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        };
+        assert!(console_input.is_err(), "后台额度查询不应获得控制台输入");
+    }
+
+    #[test]
+    fn quota_process_cannot_spawn_child_process() {
+        let exe = env::current_exe().unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let args = format!("--exact {module}::quota_no_child_process_fixture --ignored");
+        let output = run(&exe, &args, exe.parent().unwrap(), Duration::from_secs(5))
+            .ok()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(output.code, 0, "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
+
+    #[test]
+    #[ignore = "供额度子进程测试启动"]
+    fn quota_no_child_process_fixture() {
+        let exe = env::current_exe().unwrap();
+        if let Ok(mut child) = std::process::Command::new(&exe).arg("--list").spawn() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("后台额度查询不应派生孙进程");
+        }
+    }
 
     #[test]
     fn version_must_support_read_only_slash_commands() {
