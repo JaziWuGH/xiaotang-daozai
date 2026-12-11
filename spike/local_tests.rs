@@ -2,6 +2,54 @@ use super::*;
 
 #[cfg(windows)]
 #[test]
+fn christmas_desktop_and_island_snow_are_independent() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("daozai-christmas-{}", std::process::id()));
+    let dir = root.join("package");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join(COVER_FILE), include_bytes!("examples/payday/cover.png"))?;
+    fs::write(dir.join("main.js"), "function refresh() { return {status:{state:'idle',label:'圣诞桌面'}}; }")?;
+    let manifest = json!({
+        "id": CHRISTMAS_PLUGIN, "name": "圣诞桌面", "author": "小唐", "version": "1.2.1",
+        "api": 2, "runtime": "js", "entry": "main.js", "cover": COVER_FILE,
+        "owner": "status", "capabilities": ["status.page", "settings", "appearance.christmas"],
+        "dataVersion": 1, "permissions": {}, "settings": [
+            {"key": "desktop-snow", "label": "桌面落雪", "type": "switch", "default": "true"},
+            {"key": "island-snow", "label": "岛仔积雪", "type": "switch", "default": "false"}
+        ],
+    });
+    let mut invalid = manifest.clone();
+    invalid["id"] = json!("example.snow");
+    assert!(Manifest::decode(&invalid.to_string()).is_err());
+    let path = dir.join("plugin.json");
+    fs::write(&path, manifest.to_string())?;
+    let mut host = LocalPlugins::open(root.join("installed"));
+    host.install(&path)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.enable(CHRISTMAS_PLUGIN, true)?;
+    assert_eq!(host.christmas_effects(), (true, false));
+
+    let mut values = host.installed(CHRISTMAS_PLUGIN)?.values;
+    values.insert("island-snow".into(), "true".into());
+    host.save(CHRISTMAS_PLUGIN, values.clone())?;
+    assert_eq!(host.christmas_effects(), (true, true));
+    values.insert("desktop-snow".into(), "false".into());
+    host.save(CHRISTMAS_PLUGIN, values)?;
+    assert_eq!(host.christmas_effects(), (false, true));
+    host.set_status_page_enabled(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.set_status_page_enabled(CHRISTMAS_PLUGIN, true)?;
+    host.enable(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    host.enable(CHRISTMAS_PLUGIN, true)?;
+    assert_eq!(host.christmas_effects(), (false, true));
+    host.uninstall(CHRISTMAS_PLUGIN, false)?;
+    assert_eq!(host.christmas_effects(), (false, false));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
 fn selection_event_requires_grant_and_only_reaches_the_active_plugin() -> Result<()> {
     use plugin_selection::{Shortcut, MAX_AGE};
 

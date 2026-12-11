@@ -199,12 +199,15 @@ fn click_through_settings_can_toggle_interaction_and_save_the_key() {
         let _ = h.ctx.run(Default::default(), |ctx| h.app.settings_ui(ctx, false));
         output.lock().unwrap().take().unwrap()
     };
-    let label = |frame: &egui::FullOutput, text: &str| {
+    let visible_label = |frame: &egui::FullOutput, text: &str| {
         frame.shapes.iter().find_map(|shape| match &shape.shape {
             egui::Shape::Text(t) if t.galley.text() == text
                 && shape.clip_rect.contains_rect(t.visual_bounding_rect()) => Some(t.visual_bounding_rect().center()),
             _ => None,
-        }).unwrap_or_else(|| panic!("通用设置里找不到 {text}"))
+        })
+    };
+    let label = |frame: &egui::FullOutput, text: &str| {
+        visible_label(frame, text).unwrap_or_else(|| panic!("通用设置里找不到 {text}"))
     };
     let click = |h: &mut H, pos| {
         for pressed in [true, false] {
@@ -225,7 +228,17 @@ fn click_through_settings_can_toggle_interaction_and_save_the_key() {
         }).expect("鼠标穿透开关应出现在通用设置")
     };
     let _ = frame(&mut h);
-    let general = frame(&mut h);
+    let mut general = frame(&mut h);
+    for _ in 0..16 {
+        let title = crate::tr!("鼠标穿透", "Mouse click-through");
+        if visible_label(&general, title).is_some_and(|pos| pos.y < 330.0) { break; }
+        *events.lock().unwrap() = vec![
+            egui::Event::PointerMoved(egui::pos2(480.0, 300.0)),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -85.0), modifiers: egui::Modifiers::NONE },
+        ];
+        general = frame(&mut h);
+    }
+    general = frame(&mut h);
     assert!(h.app.active_mouse_passthrough_key().is_none());
     let enabled = click(&mut h, toggle(&general));
     assert_eq!(h.app.active_mouse_passthrough_key().map(|key| key.name()), Some("Alt"));

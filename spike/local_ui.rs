@@ -2399,7 +2399,13 @@ impl LocalPlugins {
         } else if record.status_page_disabled {
             settings_hint(ui, crate::tr!("岛上功能页已关闭，可在「页面管理」开启", "Island page hidden. Enable it under Pages."));
         }
-        ui.push_id(id, |ui| self.settings_form(ui, id));
+        #[cfg(windows)]
+        let built_in_controls = id == crate::christmas_desktop::PLUGIN_ID;
+        #[cfg(not(windows))]
+        let built_in_controls = false;
+        if !built_in_controls {
+            ui.push_id(id, |ui| self.settings_form(ui, id));
+        }
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
         }

@@ -265,6 +265,7 @@ fn default_refresh() -> u32 {
     60
 }
 type Values = BTreeMap<String, String>;
+const CHRISTMAS_PLUGIN: &str = "daozai.christmas-desktop";
 #[derive(Clone, Serialize, Deserialize)]
 struct Package {
     manifest: Manifest,
@@ -708,6 +709,12 @@ impl Manifest {
             return Err(fail(&format!("refreshSeconds 须为 {min_refresh}～86400 秒")));
         }
         capabilities::check(&m.runtime, &m.owner, &m.capabilities).map_err(|e| fail(&e))?;
+        let christmas = m.has_capability("appearance.christmas");
+        if christmas != (m.id == CHRISTMAS_PLUGIN)
+            || christmas && (!cfg!(windows) || m.owner != "status" || !m.permissions.is_empty())
+        {
+            return Err(fail("圣诞桌面能力仅适用于 Windows 上的官方圣诞桌面插件"));
+        }
         if m.navigation_icon.is_some() && (m.owner != "status" || !m.has_capability("status.page")) {
             return Err(fail("navigationIcon 只适用于声明了 status.page 的独立功能插件"));
         }
@@ -1265,6 +1272,7 @@ impl Package {
         }
         if self.manifest.has_capability("island.pinned") && self.manifest.supports_canvas_images() {
             input["supports_pinned_side_canvas"] = Value::Bool(true);
+            input["pinned_canvas_max_height"] = json!(crate::plugin_canvas::PINNED_MAX_HEIGHT);
         }
         if let Some(codex) = codex.filter(|_| self.manifest.has_capability("codex.tasks")) {
             input["codexTasks"] = codex.clone();
@@ -1274,6 +1282,9 @@ impl Package {
         }
         if self.manifest.has_capability("quota.read") {
             input["quotaAccounts"] = json!(quota_accounts.unwrap_or_default());
+        }
+        if self.manifest.has_capability("quota.source") {
+            input["quota_max_windows"] = json!(crate::quota_plugin::MAX_WINDOWS);
         }
         let launch_apps = launch_apps.filter(|_| self.manifest.has_capability("apps.launch"));
         if self.manifest.has_capability("apps.launch") {
@@ -1799,6 +1810,34 @@ impl LocalPlugins {
         let (id, record) = self.records.iter().find(|(_, record)| record.enabled
             && record.package.as_ref().is_some_and(|package| package.manifest.is_mail_view()))?;
         Some((id.as_str(), record.package.as_ref()?.mail_view(&record.values).ok()?))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn christmas_effects(&self) -> (bool, bool) {
+        let Some(record) = self.records.get(CHRISTMAS_PLUGIN).filter(|record|
+            record.enabled && !record.market_revoked && !record.status_page_disabled
+                && record.package.as_ref().is_some_and(|package| package.manifest.has_capability("appearance.christmas"))
+        ) else { return (false, false) };
+        Self::christmas_values(record)
+    }
+
+    #[cfg(windows)]
+    fn christmas_values(record: &Record) -> (bool, bool) {
+        let on = |key| record.values.get(key).is_some_and(|value| value == "true");
+        (on("desktop-snow"), on("island-snow"))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn christmas_switches(&self) -> (bool, bool) {
+        self.records.get(CHRISTMAS_PLUGIN).map_or((false, false), Self::christmas_values)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn set_christmas_switches(&mut self, desktop: bool, island: bool) -> Result<()> {
+        let mut values = self.installed(CHRISTMAS_PLUGIN)?.values;
+        values.insert("desktop-snow".into(), desktop.to_string());
+        values.insert("island-snow".into(), island.to_string());
+        self.save(CHRISTMAS_PLUGIN, values)
     }
 
     pub(crate) fn active_page_shortcut_colors(&self) -> Option<&BTreeMap<String, [u8; 3]>> {
