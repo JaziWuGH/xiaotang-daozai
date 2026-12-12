@@ -975,6 +975,8 @@ impl App {
             c.text(left + w / 2.0, 24.3, label, font, W::Bold, if selected { theme::WHITE } else { theme::GRAY }, H::Center);
             if r.clicked() && !selected {
                 self.shelf_tab = i;
+                #[cfg(windows)]
+                { self.shelf_tools.selection = None; }
                 self.confirm_clear = None;
                 self.clip_confirm_clear = None;
             }
@@ -990,15 +992,24 @@ impl App {
         if drag > 0.002 { self.shelf_tab = 0; }
         self.shelf_tabs(header, 13.0);
         let header=header.shifted(-self.right_header_shift(),0.0);
+        #[cfg(windows)]
+        if drag <= 0.002 && self.smart_shelf_page(c, cmds) {
+            self.shelf_x.clear();
+            return;
+        }
         if self.shelf_tab == 1 {
             self.page_clipboard(c, &header, env, cmds);
             return;
         }
         header.text(344.0,23.0,crate::tr!("添加", "Add"),size::SMALL,W::Regular,theme::GRAY,H::Right);
         if header.hit(311.0,8.0,38.0,22.0,"shelf-add").on_hover_text(crate::tr!("从电脑选择文件", "Choose files from your computer")).clicked(){cmds.push(Cmd::AddFiles);}
-        if n>5 {c.text(209.5,121.0,&crate::tr!("{first}–{last} / {n} · 滚轮查看", "{first}–{last} / {n} · Scroll for more"; first=self.shelf_first+1,last=(self.shelf_first+5).min(n)),10.5,W::Regular,theme::DIM,H::Center);}
+        #[cfg(windows)]
+        let selecting = n > 0 && drag <= 0.002 && self.shelf_tools_bar(c);
+        #[cfg(not(windows))]
+        let selecting = false;
+        if !selecting && n>5 {c.text(209.5,121.0,&crate::tr!("{first}–{last} / {n} · 滚轮查看", "{first}–{last} / {n} · Scroll for more"; first=self.shelf_first+1,last=(self.shelf_first+5).min(n)),10.5,W::Regular,theme::DIM,H::Center);}
 
-        if n > 0 {
+        if !selecting && n > 0 {
             // 「添加」左边的「清空」：第一次点变红，3 秒内再点才真正清空。
             // 「确认」与「清空」同宽，不会挤到顶栏时间。
             let confirming = self.confirm_clear.is_some();
@@ -1058,34 +1069,43 @@ impl App {
         let scroll = self.shelf_scroll.pos;
         let row = c.clipped(36.0, 28.0, 347.0, 100.0);
         let dt = self.dt;
-        let items = self.shelf.items.clone();
-        self.icons.retain(&items);
-        self.shelf_x.retain(|p, _| items.contains(p));
-        for (i, p) in items.iter().enumerate() {
+        // 仅维护屏内五项及两侧缓冲项，长列表不逐帧复制路径或更新离屏弹簧。
+        let first = (scroll as usize).min(n.saturating_sub(5));
+        let range = first.saturating_sub(3)..(first+8).min(n);
+        self.icons.retain(&self.shelf.items[first.saturating_sub(12)..(first+17).min(n)]);
+        self.shelf_x.retain(|p,_|self.shelf.items[range.clone()].contains(p));
+        for i in range {
+            let p = &self.shelf.items[i];
             let target = center + (i as f32 - scroll - (visible - 1.0) / 2.0) * slot;
-            let born = self.shelf_born.get(p).copied();
-            let s = self.shelf_x.entry(p.clone()).or_insert_with(|| {
+            let age = self.shelf_born.get(p).map(|at|(self.t-at) as f32).filter(|age|*age<0.65);
+            let s = if let Some(s) = self.shelf_x.get_mut(p) { s } else {
                 // 新放入的从右侧滑进来；启动时已有的直接就位
-                let start = if born.is_some() { target + slot * 0.9 } else { target };
-                Spring::new(start, 230.0, 0.9)
-            });
+                let start = if age.is_some_and(|t| t<0.35) { target + slot * 0.9 } else { target };
+                self.shelf_x.entry(p.clone()).or_insert_with(|| Spring::new(start, 230.0, 0.9))
+            };
             s.target = target;
             s.step(dt);
             let x = s.pos;
             if x < 0.0 || x > 420.0 {
                 continue;
             }
-            let appear = born.map(|b| smoothstep(0.0, 0.35, (self.t - b) as f32)).unwrap_or(1.0);
+            let appear = age.map(|t| smoothstep(0.0, 0.35, t)).unwrap_or(1.0);
             let edge = smoothstep(26.0, 60.0, x) * smoothstep(392.0, 358.0, x);
             let a = appear * edge;
             if a <= 0.01 {
                 continue;
             }
+            let p = &p.clone();
             let r = row.hit_drag(x - 31.0, 30.0, 62.0, 78.0, ("shelf", p));
             let show_hint=self.shelf_menu_rect.is_none() && !r.context_menu_opened() && !r.secondary_clicked();
             if show_hint {r.clone().on_hover_text(p.display().to_string());}
             let (h, pr) = row.hover_t(&r);
             let cc = row.faded(a).scaled(x, 66.0, 1.0 - 0.04 * pr);
+            if let Some(t) = age {
+                let flash=cc.faded(1.0-smoothstep(0.26,0.65,t));
+                flash.fill(x-31.0,30.0,62.0,77.0,10.0,Color32::from_rgba_unmultiplied(50,159,250,55));
+                flash.stroke(x-31.0,30.0,62.0,77.0,10.0,1.0,theme::CYAN);
+            }
             if h > 0.01 {
                 cc.fill(x - 31.0, 30.0, 62.0, 78.0, 10.0, Color32::from_white_alpha((16.0 * h) as u8));
             }
@@ -1096,6 +1116,18 @@ impl App {
             cc.text(x, 86.0, &name, size::SMALL, W::Semibold, theme::WHITE, H::Center);
             let meta=self.icons.get(c.ui.ctx(),p).map(|preview|preview.metadata).unwrap_or_default();
             cc.text(x, 99.0, &meta, size::TINY, W::Regular, theme::GRAY, H::Center);
+            #[cfg(windows)]
+            if let Some(selected) = &mut self.shelf_tools.selection {
+                if r.clicked() && !selected.remove(p) {selected.insert(p.clone());}
+                if selected.contains(p) {
+                    cc.stroke(x-31.0,30.0,62.0,77.0,10.0,1.0,theme::BLUE);
+                    cc.circle(x+22.0,39.0,7.0,theme::BLUE);
+                    paint::check(&cc,x+22.0,39.0,7.0,1.0,1.3,Color32::WHITE);
+                } else {
+                    cc.ring(x+22.0,39.0,6.5,1.2,theme::GRAY);
+                }
+                continue;
+            }
             if r.drag_started() && p.exists() {cmds.push(Cmd::DragFile(p.clone()));}
             let remove=row.hit(x+15.0,30.0,17.0,18.0,("shelf-remove",p));
             let remove_card=row.faded(a);
@@ -1107,10 +1139,14 @@ impl App {
                 if ui.button(crate::tr!("打开", "Open")).clicked(){if p.exists(){cmds.push(Cmd::Open(p.clone()));}ui.close_menu();}
                 if ui.button(crate::tr!("在文件夹中显示", "Show in folder")).clicked(){cmds.push(Cmd::Reveal(p.clone()));ui.close_menu();}
                 if ui.button(crate::tr!("复制完整路径", "Copy full path")).clicked(){cmds.push(Cmd::Copy(p.display().to_string()));ui.close_menu();}
+                #[cfg(windows)]
+                if let Some(label)=crate::shelf_tools::smart_label(p) {
+                    if ui.button(label).clicked(){self.smart_shelf_file(p.clone(), c.ui.ctx());ui.close_menu();}
+                }
                 if ui.button(crate::tr!("从置物架移除", "Remove from shelf")).clicked(){delete=true;ui.close_menu();}
                 self.shelf_menu_rect=Some(egui::Frame::menu(ui.style()).widget_rect(ui.min_rect()));
             });
-            if delete { self.shelf.remove(p); self.icons.remove(p); self.shelf_x.remove(p); self.shelf_born.remove(p); self.shelf_first=self.shelf_first.min(self.shelf.items.len().saturating_sub(5)); }
+            if delete { self.shelf.remove(p); self.icons.remove(p); self.shelf_x.remove(p); self.shelf_born.remove(p); self.shelf_first=self.shelf_first.min(self.shelf.items.len().saturating_sub(5)); break; }
             else if r.clicked() { if p.exists(){cmds.push(Cmd::Open(p.clone()));} else {self.say(crate::tr!("文件已移动或删除，可从置物架移除", "File moved or deleted. You can remove it from the shelf."));} }
         }
     }
@@ -1183,7 +1219,11 @@ impl App {
             let y = 44.0 + row as f32 * 22.5;
             let key = clip.text.as_str();
             let widget_key = egui::Id::new(key);
-            let r = c.hit(48.0, y - 10.0, 254.0, 20.0, ("clip", widget_key));
+            let smart_width=if cfg!(windows) {32.0} else {0.0};
+            let r = c.hit(48.0, y - 10.0, 254.0-smart_width, 20.0, ("clip", widget_key));
+            // 在原响应上增加拖出，保留单击复制和记录重排时的命中标识。
+            let r = if c.live {r.interact(egui::Sense::click_and_drag())} else {r};
+            if r.drag_started_by(egui::PointerButton::Primary) {_cmds.push(Cmd::DragText(key.to_owned()));}
             let (h, _) = c.hover_t(&r);
             if h > 0.01 {
                 c.fill(48.0, y - 10.0, 323.0, 20.0, 7.0, Color32::from_white_alpha((12.0 * h) as u8));
@@ -1193,11 +1233,17 @@ impl App {
             } else {
                 c.circle(58.0, y, 2.2, Color32::from_gray(110));
             }
-            let text = c.fit(&crate::clipboard::preview(&clip.text), size::BODY, W::Regular, 192.0);
+            let text = c.fit(&crate::clipboard::preview(&clip.text), size::BODY, W::Regular, 192.0-smart_width);
             c.text(68.0, y + 3.8, &text, size::BODY, W::Regular, Color32::from_gray(235), H::Left);
-            c.text(297.0, y + 3.5, &clip.at, size::TINY, W::Regular, theme::DIM, H::Right);
+            c.text(297.0-smart_width, y + 3.5, &clip.at, size::TINY, W::Regular, theme::DIM, H::Right);
+            #[cfg(windows)]
+            {
+                let smart = c.hit(270.0, y - 9.0, 31.0, 18.0, ("clip-smart", widget_key)).on_hover_text(crate::tr!("提取待办、翻译或润色","Create task, translate or polish"));
+                c.centered_text(285.5,y,crate::tr!("处理","Tools"),size::TINY,W::Semibold,theme::BLUE,H::Center);
+                if smart.clicked(){self.smart_shelf_text(key.to_owned(), c.ui.ctx());}
+            }
             let tip: String = clip.text.chars().take(400).collect();
-            let r = r.on_hover_text(crate::tr!("{tip}{ellipses}\n点击复制", "{tip}{ellipses}\nClick to copy"; ellipses=if clip.text.chars().count()>400 { "…" } else { "" }));
+            let r = r.on_hover_text(crate::tr!("{tip}{ellipses}\n点击复制，也可拖到其他应用", "{tip}{ellipses}\nClick to copy or drag to another app"; ellipses=if clip.text.chars().count()>400 { "…" } else { "" }));
             let topped = clip.top_order.is_some();
             let top = c.hit(302.0, y - 9.0, 18.0, 18.0, ("clip-top", widget_key)).on_hover_text(if topped {
                 crate::tr!("取消置顶", "Remove from top")
@@ -1258,7 +1304,7 @@ impl App {
         }
     }
 
-    /// 拖入遮罩：流动虚线框 + 跟随光标的柔光 + 上下轻跳的托盘图标。
+    /// 拖入遮罩复用拖放期间的重绘，伙伴接住落下的纸片后轻轻回弹。
     pub(crate) fn drag_overlay(&self, c: &Card) {
         let (x, y, w, h) = (42.0, 31.0, 335.0, 93.0);
         c.fill(x, y, w, h, 12.0, Color32::from_black_alpha(110));
@@ -1268,8 +1314,28 @@ impl App {
             c.clipped(x, y, w, h).glow(px, py, 90.0, Color32::from_rgba_unmultiplied(120, 170, 255, 34));
         }
         c.dashed(x, y, w, h, 12.0, 1.4, Color32::from_white_alpha(230), self.t as f32 * 14.0);
-        let bob = ((self.t * 5.0).sin() as f32 * 0.5 + 0.5) * 3.0;
-        paint::tray(c, 209.5, 64.0, 30.0, bob, theme::WHITE, Color32::from_gray(90));
+        if self.pet_enabled() {
+            let x = 202.5 + self.cursor_local.map_or(0.0, |p| (p.x-209.5).clamp(-110.0,110.0)*0.24);
+            let phase = (self.t*0.95).fract() as f32;
+            let fall = (phase/0.58).min(1.0);
+            let bounce = (phase-0.49).max(0.0);
+            let press = (bounce*17.0).sin()*(-bounce*6.0).exp();
+            let y = 64.0 + 3.6*press;
+            let hand = x+18.0+3.0*(1.0-fall);
+            c.fill(x-23.0,y-12.5,46.0,25.0,12.5,Color32::from_rgb(20,19,30));
+            c.stroke(x-23.0,y-12.5,46.0,25.0,12.5,1.0,Color32::from_white_alpha(90));
+            for d in [-1.0,1.0] {
+                c.fill(x+d*7.0-1.0,y-6.0+fall*2.0,4.0,8.0-3.0*press,2.0,Color32::WHITE);
+                c.fill(x+d*13.0-2.0,y+2.0,4.0,2.0,1.0,Color32::from_rgb(255,130,156));
+            }
+            let paper=c.faded(smoothstep(0.0,0.1,phase)*(1.0-smoothstep(0.56,0.67,phase)));
+            paint::file_glyph(&paper,paint::FileKind::Doc,hand+5.0*(1.0-fall),43.5+26.0*fall*fall,16.0);
+            paint::file_glyph(c,paint::FileKind::Folder,hand,y+9.0,21.0);
+            for d in [-1.0,1.0] {c.circle(hand+d*11.0,y+8.0,3.7,Color32::WHITE);}
+        } else {
+            let bob = ((self.t * 5.0).sin() as f32 * 0.5 + 0.5) * 3.0;
+            paint::tray(c, 209.5, 64.0, 30.0, bob, theme::WHITE, Color32::from_gray(90));
+        }
         c.text(209.5, 98.0, crate::tr!("松手放进置物架", "Release to add to the shelf"), 12.0, W::Semibold, theme::WHITE, H::Center);
     }
 
@@ -1385,7 +1451,9 @@ impl App {
             let can_edit = self.editing.is_none() && (!self.adding || self.buf.trim().is_empty());
             if self.editing != Some(i) {
                 let hover_title = title.clone().on_hover_cursor(egui::CursorIcon::Text);
-                if item.is_repeating() {
+                if item.source_image.is_some() {
+                    hover_title.on_hover_text(crate::tr!("{title}\n右键定位原图", "{title}\nRight-click to locate the image";title=item.text));
+                } else if item.is_repeating() {
                     let repeat = crate::model::repeat_label(item.repeat);
                     let today = if today_item { "" } else { crate::tr!(" · 今天不用做", " · Not due today") };
                     hover_title.on_hover_text(format!("{}\n{repeat}{today}", item.text));
@@ -1450,8 +1518,17 @@ impl App {
             paint::close(c, 361.5, y, 2.4, theme::GRAY);
             let mut edit_details = false;
             title.context_menu(|ui| {
+                if let Some(path) = &item.source_image {
+                    if ui.button(crate::tr!("定位原图", "Locate image")).clicked() {
+                        _cmds.push(Cmd::Reveal(path.clone()));
+                        ui.close_menu();
+                    }
+                }
                 if ui.button(crate::tr!("编辑与提醒…", "Edit task and reminder…")).clicked() { edit_details = true; ui.close_menu(); }
                 if ui.button(crate::tr!("取消提醒", "Remove reminder")).clicked() { self.todos.items[i].due = None; self.todos.save(); ui.close_menu(); }
+                if item.source_image.is_some() {
+                    self.shelf_menu_rect=Some(egui::Frame::menu(ui.style()).widget_rect(ui.min_rect()));
+                }
             });
             if can_edit && (reminder_clicked || edit_details) {
                 self.cancel_edit();

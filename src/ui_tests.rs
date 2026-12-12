@@ -199,6 +199,304 @@ fn gemini_closed_dialogs_discard_completed_logins_without_saving(){
 }
 
 #[test]
+fn time_island_shortcut_is_optional_and_never_turns_a_page_on() {
+    use crate::app::{CALENDAR_PAGE, FOCUS_PAGE, TODO_PAGE, TIME_ISLAND_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    assert_eq!(h.app.settings.time_island_shortcut,Some(FOCUS_PAGE));
+    assert!(h.app.shortcut_pages().all(|p|p!=TODO_PAGE && p!=TIME_ISLAND_PAGE));
+    h.app.show_page(TIME_ISLAND_PAGE);
+    h.app.settings.time_island_shortcut=None;
+    h.hover(H::local(180.,70.),1.);
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label));
+    assert!(!has(&h,"去专注") && has(&h,"待办 0"));
+    h.app.settings.time_island_shortcut=Some(CALENDAR_PAGE);
+    h.app.settings.visible_pages[CALENDAR_PAGE]=false;
+    h.frame(vec![]);
+    assert!(!has(&h,"日程") && !h.app.module_on(CALENDAR_PAGE));
+    h.app.settings.visible_pages[CALENDAR_PAGE]=true;
+    h.hover(H::local(180.,70.),0.2);
+    h.click_text("日程");
+    assert_eq!(h.app.page,CALENDAR_PAGE);
+    assert!(h.app.module_on(FOCUS_PAGE) && !h.app.pomo.running);
+}
+
+#[test]
+fn time_island_uses_current_conditions_until_the_timeline_moves() {
+    use chrono::TimeZone;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let start=chrono::Local.with_ymd_and_hms(2026,10,28,9,0,0).single().unwrap().timestamp();
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{
+        at:start+2400,code:71,temp:-2.,place:"杭州".into(),
+        hourly:(0..12).map(|i|crate::weather::Hour{at:start+3600*i,hour:9+i as u32,code:Some(61),day:true,..Default::default()}).collect(),
+        ..Default::default()
+    });
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(205.,70.),1.);
+    let has=|h:&H,needle:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(needle)));
+    assert!(has(&h,"实况") && has(&h,"雪"));
+    h.click(H::local(377.,182.));
+    h.frame(vec![]);
+    assert!(has(&h,"逐小时预报") && has(&h,"雨"));
+    h.ctx.style_mut(|s|s.animation_time=0.);
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+}
+
+#[test]
+fn time_island_weather_strip_previews_all_scenes_without_changing_real_data() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("漫游");
+    h.hover(H::local(180.,70.),0.2);
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(label)));
+    for (i,(clock,label)) in [
+        ("14:00","晴"),("14:30","晴间多云"),("15:00","阴"),("15:30","雾"),
+        ("16:00","毛毛雨"),("16:30","小雨"),("17:00","日落"),("18:00","阵雨"),
+        ("19:00","雷阵雨"),("19:30","夜间多云"),("20:00","大风"),("21:00","小雪"),("22:00","晴夜"),
+    ].into_iter().enumerate() {
+        h.click(H::local(53.5+i as f32*26.,235.));
+        h.frame(vec![]);
+        assert!(has(&h,clock) && has(&h,&format!("天气演示  ·  {label} ")),"{label}");
+        assert!(h.ctx.read_response(egui::Id::new(("card",true,"umbrella"))).is_none());
+    }
+    h.click(H::local(209.5,182.));
+    h.frame(vec![]);
+    assert!(has(&h,"天气演示  ·  阵雨"));
+    h.click_text("退出演示");
+    h.frame(vec![]);
+    assert!(has(&h,"09:41") && !has(&h,"天气演示"));
+    assert!(h.app.weather.snapshot.is_none() && h.app.todos.items.is_empty());
+}
+
+#[test]
+fn time_island_scrubs_and_hides_the_pointer_only_on_the_track() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("漫游");
+    let is_time=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label));
+    let button=|pos,pressed|egui::Event::PointerButton{pos,button:egui::PointerButton::Primary,pressed,modifiers:Default::default()};
+    for y in [95.,155.,172.,192.,201.] {
+        let from=H::local(140.,y);
+        h.hover(from,0.1);
+        assert_ne!(h.cursor_icon,egui::CursorIcon::None,"y={y}");
+        h.frame(vec![button(from,true)]);
+        let to=H::local(285.,182.);
+        h.hover(to,0.1);
+        h.frame(vec![button(to,false)]);
+        assert!(is_time(&h,"17:00"),"y={y}");
+    }
+    let from=H::local(168.,182.);
+    h.hover(from,0.1);
+    assert_eq!(h.cursor_icon,egui::CursorIcon::None);
+    h.frame(vec![button(from,true)]);
+    h.hover(H::local(209.5,182.),0.1);
+    assert!(is_time(&h,"18:00"));
+    let off=H::local(330.,201.);
+    h.hover(off,0.1);
+    assert_ne!(h.cursor_icon,egui::CursorIcon::None);
+    h.frame(vec![button(off,false)]);
+    assert!(is_time(&h,"18:00"));
+}
+
+#[test]
+fn time_island_animates_only_when_open_and_visible() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    let moving=crate::bar_layout::animations_enabled() && h.ctx.style().animation_time>0.;
+    assert_eq!(h.app.time_island.repaint_after.is_some(),moving);
+    h.click_text("漫游");
+    h.hover(H::local(75.,133.),0.8);
+    h.click(H::local(75.,133.));
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.click(H::local(345.,55.));
+    h.hover(H::local(180.,70.),0.2);
+    assert_eq!(h.app.time_island.repaint_after.is_some(),moving);
+    h.screen_locked=true;
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.screen_locked=false;
+    h.app.show_page(crate::app::FOCUS_PAGE);
+    h.frame(vec![]);
+    assert!(h.app.time_island.repaint_after.is_none());
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.t+=5.;
+    h.hover(Pos2::new(2.,WIN_H-2.),1.);
+    assert!(!h.app.open && h.app.time_island.repaint_after.is_none());
+}
+
+#[test]
+fn time_island_rain_keeps_moving_after_entry() {
+    if !crate::bar_layout::animations_enabled() {return;}
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click_text("漫游");
+    h.frame(vec![]);
+    h.click(H::local(209.5,182.));
+    h.hover(H::local(180.,70.),2.);
+    let drops=|h:&H|h.shapes.iter().filter_map(|s|match &s.shape {
+        egui::Shape::LineSegment{points,stroke} if stroke.width<1. && points[1].y-points[0].y>3. => Some(*points),
+        _=>None,
+    }).collect::<Vec<_>>();
+    let first=drops(&h);
+    assert!(first.len()>10);
+    h.hover(H::local(180.,70.),0.3);
+    assert_ne!(first,drops(&h));
+}
+
+#[test]
+fn time_island_preview_is_isolated_and_preserves_hourly() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.weather.hourly_open=true;
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.frame(vec![]);
+    h.click_text("漫游");
+    h.frame(vec![]);
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="17:00")));
+    h.click(H::local(209.5,182.));
+    h.frame(vec![]);
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("阵雨"))));
+    assert!(h.ctx.read_response(egui::Id::new(("card",true,"umbrella"))).is_none());
+    h.click_text("退出演示");
+    assert!(!h.app.time_island.demo);
+    assert!(h.app.weather.hourly_open && h.app.weather.snapshot.is_none());
+    assert!(h.app.todos.items.is_empty());
+}
+
+#[test]
+fn time_island_keeps_preview_time_across_the_hour_then_returns_to_now() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h = H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    let shown = |h:&H,label:&str| h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label));
+    h.click(H::local(50.,182.));
+    h.frame(vec![]);
+    assert!(!shown(&h,"回到现在"),"已过去的刻度应归到现在");
+    h.click(H::local(111.,182.));
+    for clock in ["09:59:59","10:00:00","11:00:00"] {
+        h.frame_at_clock(vec![],60.,clock);
+        assert!(shown(&h,"11:15") && shown(&h,"回到现在"),"{clock} 时仍应预览 11:15");
+    }
+    h.frame_at_clock(vec![],60.,"11:16:00");
+    assert!(shown(&h,"11:16") && !shown(&h,"回到现在"));
+}
+
+#[test]
+fn time_island_reopens_at_now_from_hotkey_unread_and_same_page() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h = H::new();
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    for route in 0..3 {
+        h.click_text("漫游");
+        h.frame(vec![]);
+        h.click(H::local(80.,133.));
+        h.frame(vec![]);
+        assert!(h.app.time_island.demo && h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="返回")));
+        h.island_hotkey_pressed=true;
+        h.frame(vec![]);
+        h.hover(Pos2::new(2.,WIN_H-2.),0.5);
+        assert!(!h.app.open);
+        match route {
+            0=>h.island_hotkey_pressed=true,
+            1=>h.app.reveal_unread(),
+            _=>h.app.show_page(crate::app::TIME_ISLAND_PAGE),
+        }
+        h.hover(H::local(180.,70.),1.);
+        assert!(h.app.open && !h.app.time_island.demo);
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="09:41")));
+    }
+}
+
+#[test]
+fn time_island_real_forecast_matches_agenda_and_saves_one_reminder() {
+    use chrono::TimeZone;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let start=chrono::Local.with_ymd_and_hms(2026,10,28,9,0,0).single().unwrap().timestamp();
+    let hours=(0..12).map(|i|crate::weather::Hour{at:start+3600*i,hour:9+i as u32,code:Some(61),rain:Some(80),day:true,..Default::default()}).collect();
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{hourly:hours,place:"杭州".into(),..Default::default()});
+    h.app.todos.items.push(crate::model::TodoItem{due:Some("2026-10-28 20:30".into()),..crate::model::TodoItem::new("买菜")});
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(205.,70.),1.);
+    h.frame(vec![]);
+    h.click(H::local(377.,182.));
+    h.frame(vec![]);
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains("买菜"))));
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains("30 分钟"))));
+    h.click(H::local(280.,158.));
+    h.click(H::local(280.,116.));
+    let list=crate::model::TodoList::load();
+    assert_eq!(list.items.len(),2);
+    assert_eq!(list.items[1].due.as_deref(),Some("2026-10-28 19:50"));
+    h.hover(H::local(210.,150.),2.);
+    let textures=h.ctx.tex_manager().read().num_allocated();
+    for _ in 0..45 {h.frame(vec![]);}
+    assert_eq!(h.ctx.tex_manager().read().num_allocated(),textures);
+    h.click_text("回到现在");
+    h.frame(vec![]);
+    assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()=="09:41")));
+}
+
+#[test]
+fn time_island_works_with_weather_off_and_links_to_focus() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.visible_pages[crate::app::WEATHER_PAGE]=false;
+    h.app.todos.items.push(crate::model::TodoItem::new("取快递"));
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    for label in ["09:41","天气已关闭","待办 1","待办  取快递"] {
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text()==label)),"{label}");
+    }
+    assert!(!h.app.weather.loading);
+    let fills_body=h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Mesh(m)
+        if m.vertices.len()>100 && m.vertices.iter().all(|v|v.color.a()>100)
+        && s.shape.visual_bounding_rect().width()>=crate::app::PW-1.
+        && s.shape.visual_bounding_rect().height()>=crate::time_island::HEIGHT-1.
+        && m.vertices.iter().any(|v|v.color!=m.vertices[0].color)));
+    assert!(fills_body,"一整片风景应延续至标题和操作区的外缘");
+    h.click_text("去专注");
+    assert_eq!(h.app.page,crate::app::FOCUS_PAGE);
+    assert!(!h.app.pomo.running);
+}
+
+#[test]
+fn time_island_keeps_future_weather_and_overlapping_calendar_entries() {
+    use chrono::TimeZone;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let start=chrono::Local.with_ymd_and_hms(2026,10,28,10,0,0).single().unwrap().timestamp();
+    let hour=crate::weather::Hour{at:start,hour:10,code:Some(71),day:true,..Default::default()};
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{hourly:vec![hour],place:"杭州".into(),..Default::default()});
+    h.app.calendar.events=vec![crate::mail::Meeting{uid:"brief".into(),title:"选题会".into(),start:start-3600,end:Some(start+1200),all_day:false,at:String::new()}];
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    h.hover(H::local(180.,70.),1.);
+    h.click(H::local(72.,182.));
+    h.frame(vec![]);
+    for label in ["10:00","雪","日程进行中","选题会"] {
+        assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t)if t.galley.text().contains(label))),"{label}");
+    }
+    h.click(H::local(95.,133.));
+    assert_eq!(h.app.page,crate::app::CALENDAR_PAGE);
+    assert_eq!(h.app.calendar.view.day.to_string(),"2026-10-28");
+}
+
+#[test]
 fn weather_content_tap_switches_both_ways_with_a_short_transition(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for (x,y) in [(100.0,75.0),(270.0,82.0)] {
@@ -234,7 +532,7 @@ fn weather_forecast_tap_toggles_hours_and_preserves_them_on_solar_return(){
 #[test]
 fn weather_content_tap_keeps_other_controls_independent(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
-    for (x,y,target) in [(375.0,crate::app::WEATHER_H-7.0,8),(394.0,18.0,8),(367.0,18.0,0),(398.0,68.0,crate::app::BLUETOOTH_PAGE),(20.0,68.0,7)] {
+    for (x,y,target) in [(375.0,crate::app::WEATHER_H-7.0,8),(394.0,18.0,8),(367.0,18.0,0),(398.0,68.0,crate::app::TIME_ISLAND_PAGE),(20.0,68.0,7)] {
         let mut h=H::new();h.app.settings.pet=false;
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"歌曲".into(),artist:"歌手".into(),playing:true,..Default::default()};
         h.app.weather.snapshot=Some(crate::weather::Snapshot{place:"杭州".into(),temp:19.0,..Default::default()});
@@ -953,9 +1251,10 @@ fn v0649_settings_and_mail_accounts_survive_upgrade(){
         crate::model::Settings::load().save();
         let saved=std::fs::read_to_string(directory.join("settings.txt")).unwrap();
         for line in legacy.lines().filter(|line|!line.starts_with("visible_pages=")&&!line.starts_with("page_order=")){assert!(saved.lines().any(|value|value==line),"升级保存不能改变旧设置：{line}");}
-        // 旧 10 页存档：第 9 页是世界时钟，新版把它搬到最后一页；系统性能默认关、无线设备默认开。
-        assert!(saved.lines().any(|value|value=="visible_pages=101111110011"),"旧页面开关应保留，世界时钟接到最后一页"); 
-        assert!(saved.lines().any(|value|value=="page_order=5,2,0,1,3,4,6,7,8,9,10,11"),"旧顺序应保留，新增页接在最后");
+        // 旧 9 页存档：世界时钟补在最后一页，官方新增的性能/无线/时光岛按默认值补齐。
+        assert!(saved.lines().any(|value|value=="visible_pages=1011111100111"),"旧页面开关应保留，世界时钟接到最后一页");
+        let order=saved.lines().find(|line|line.starts_with("page_order=")).unwrap();
+        assert!(saved.lines().any(|value|value=="page_order=5,2,0,1,3,4,6,7,8,11,9,10,12"),"旧顺序应保留，新增页接在天气之后：{order}");
     }
     std::fs::write(directory.join("mail-accounts.json"),br#"[{"email":"OldUser@qq.com","provider":"qq","enabled":true},{"email":"old@icloud.com","provider":"icloud","enabled":false}]"#).unwrap();
     let accounts=crate::mail::load_accounts();
@@ -1536,6 +1835,7 @@ struct H {
     ctx: egui::Context,
     app: App,
     t: f64,
+    cursor_icon: egui::CursorIcon,
     cursor: Option<Pos2>,
     cmds:Vec<crate::app::Cmd>,
     region:Rect,
@@ -1553,6 +1853,7 @@ struct H {
     screen_locked: bool,
     fullscreen: bool,
     fullscreen_game: bool,
+    calendar_date: (&'static str, &'static str),
     island_hotkey_pressed: bool,
     browser_at_top: Option<bool>,
     file_drop_zone:Option<Rect>,
@@ -1582,12 +1883,15 @@ impl H {
         let mut app = App::new(&ctx, Options { fetch_lyrics: false, pet_idle: 1e9 });
         // 既有布局断言以「时间常驻关闭」为基线；新功能的测试会显式打开。
         app.settings.time_resident=false;
-        Self { ctx, app, t: 0.0, cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![],display_clock:"09:41:00".into(),display_today:"2026-10-28".into(),display_date:"10月28日 周三".into(),display_label:String::new(),cities:vec![],main_utc_minutes:0 }
+        Self { ctx, app, t: 0.0, cursor_icon:Default::default(),cursor: None,cmds:vec![],region:Rect::NOTHING,hit:Rect::NOTHING,top_bar_notice:None,animating:false,interactive_transition:false,shapes:Vec::new(), bt:Vec::new(),receivers:Vec::new(),media:Default::default(),power:(None,false),network:None,system_idle:None,screen_locked:false,fullscreen:false,fullscreen_game:false,calendar_date:("2026-10-28","10月28日 周三"),island_hotkey_pressed:false,browser_at_top:None,file_drop_zone:None,hovered_files:vec![],dropped_files:vec![],display_clock:"09:41:00".into(),display_today:"2026-10-28".into(),display_date:"10月28日 周三".into(),display_label:String::new(),cities:vec![],main_utc_minutes:0 }
     }
     fn frame(&mut self, events: Vec<egui::Event>) {
         self.frame_at_refresh(events, 60.0);
     }
     fn frame_at_refresh(&mut self, events: Vec<egui::Event>, hz: f64) -> std::time::Duration {
+        self.frame_at_clock(events, hz, "09:41:00")
+    }
+    fn frame_at_clock(&mut self, events: Vec<egui::Event>, hz: f64, clock: &str) -> std::time::Duration {
         self.t += 1.0 / hz;
         let raw = egui::RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(crate::app::CANVAS_W, WIN_H))),
@@ -1604,9 +1908,9 @@ impl H {
         let env = Env {
             t: self.t,
             interaction_interval: std::time::Duration::from_secs_f64(1.0 / hz),
-            clock: "09:41:00".into(),
-            today: "2026-10-28".into(),
-            date: "10月28日 周三".into(),
+            clock: clock.into(),
+            today: self.calendar_date.0.into(),
+            date: self.calendar_date.1.into(),
             display_clock: self.display_clock.clone(),
             display_today: self.display_today.clone(),
             display_date: self.display_date.clone(),
@@ -1644,6 +1948,7 @@ impl H {
                 repaint_after=frame.repaint_after;
             });
         });
+        self.cursor_icon=output.platform_output.cursor_icon;
         self.shapes=output.shapes;
         repaint_after
     }
@@ -3429,7 +3734,7 @@ fn hold_open_header_controls_do_not_overlap_during_page_transitions() {
 fn music_header_shortcut_returns_from_every_page_without_controlling_playback() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for playing in [true,false] {
-        let mut h=H::new();h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,9,10,11];
+        let mut h=H::new();h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12];
         h.media=crate::smtc::NowPlaying{source:"cloudmusic.exe".into(),title:"Track".into(),artist:"Artist".into(),playing,duration:120.0,..Default::default()};
         h.app.set_page_visible(crate::app::PERFORMANCE_PAGE,true);
         for page in 1..crate::app::PAGE_NAMES.len() {
@@ -3493,7 +3798,7 @@ fn wheel_navigation_reaches_every_page_in_both_directions(){
     h.app.shelf.items.clear();h.app.todos.items.clear();
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     h.hover(H::local(210.0,18.0),0.3);
-    for (delta,pages) in [(-40.0,[1,2,3,4,5,6,7,8,10,11,0]),(40.0,[11,10,8,7,6,5,4,3,2,1,0])] {
+    for (delta,pages) in [(-40.0,[1,2,3,4,5,6,7,8,11,10,12,0]),(40.0,[12,10,11,8,7,6,5,4,3,2,1,0])] {
         for page in pages {
             h.wheel(delta);
             assert_eq!(h.app.page,page,"滚轮翻页不能被空的置物架或待办卡住");
@@ -4057,7 +4362,7 @@ fn touch_swipe_keeps_the_island_open_when_the_mouse_cursor_is_elsewhere(){
 }
 
 #[test]
-fn navigation_wraps_between_ten_pages_and_notification_settings_remain_accessible() {
+fn navigation_wraps_between_default_pages_and_notification_settings_remain_accessible() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);h.click(H::local(21.0,68.0));assert_eq!(h.app.page,crate::app::WORLD_CLOCK_PAGE);
     h.hover(H::local(300.0,60.0),0.8);h.click(H::local(398.0,68.0));assert_eq!(h.app.page,0);
@@ -4650,7 +4955,7 @@ fn quota_accounts_switch_independently_and_hide_with_the_page() {
 fn page_visibility_is_saved_and_sets_the_starting_page() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    assert_eq!(h.app.settings.visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true]);
+    assert_eq!(h.app.settings.visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,true]);
     assert!(h.app.settings.show_battery);
     h.app.settings.show_battery=false;
     h.app.set_page_visible(0,false);
@@ -4658,19 +4963,19 @@ fn page_visibility_is_saved_and_sets_the_starting_page() {
     h.app.settings.save();
     let settings=crate::model::Settings::load();
     assert!(!settings.show_battery);
-    assert_eq!(settings.visible_pages,[false,true,true,false,true,true,true,true,true,false,true,true]);
+    assert_eq!(settings.visible_pages,[false,true,true,false,true,true,true,true,true,false,true,true,true]);
     let restarted=App::new(&h.ctx,Options{fetch_lyrics:false,pet_idle:1e9});
     assert_eq!(restarted.page(),1);
     assert_eq!(restarted.settings.visible_pages,settings.visible_pages);
     assert!(!restarted.settings.show_battery);
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=000000\n").unwrap();
-    assert_eq!(crate::model::Settings::load().visible_pages,[false,false,false,false,false,false,false,false,false,false,true,true],"旧版存档全关时，新增的无线设备页与世界时钟页按默认开启");
+    assert_eq!(crate::model::Settings::load().visible_pages,[false,false,false,false,false,false,false,false,false,false,true,false,true],"旧版存档全关时，保留原本仅开启的无线设备页，世界时钟按默认开启");
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=1000000\n").unwrap();
     let legacy=crate::model::Settings::load();
-    assert_eq!(legacy.visible_pages,[true,false,false,false,false,false,false,true,true,false,true,true],"旧版页面开关应保留，并开启新增的日程页、天气页与世界时钟页");
-    assert_eq!(legacy.hidden_settings_pages,[false;12],"旧版关闭的页面应保留设置入口");
+    assert_eq!(legacy.visible_pages,[true,false,false,false,false,false,false,true,true,false,true,true,true],"旧版页面开关应保留，并开启新增的日程、天气、时光岛与世界时钟");
+    assert_eq!(legacy.hidden_settings_pages,[false;crate::app::PAGE_NAMES.len()],"旧版关闭的页面应保留设置入口");
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=invalid\n").unwrap();
-    assert_eq!(crate::model::Settings::load().visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true]);
+    assert_eq!(crate::model::Settings::load().visible_pages,[true,true,true,true,true,true,true,true,true,false,true,true,true]);
 }
 
 #[test]
@@ -4710,7 +5015,7 @@ fn battery_module_can_disable_only_the_power_warning() {
 fn page_visibility_skips_hidden_pages_in_every_navigation_control() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    for page in [1,3,4,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [1,3,4,6,7,8,9,10,11,12] {h.app.set_page_visible(page,false);}
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     for expected in [2,5,0] {
         h.click(H::local(398.0,68.0));
@@ -4740,7 +5045,7 @@ fn page_visibility_moves_away_from_hidden_page_and_keeps_one_page() {
     h.app.set_page_visible(4,false);
     assert_eq!(h.app.page,0);
     assert!(!h.app.is_editing());
-    for page in [0,1,3,5,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [0,1,3,5,6,7,8,9,10,11,12] {h.app.set_page_visible(page,false);}
     assert_eq!(h.app.page,2);
     h.app.set_page_visible(2,false);
     assert!(h.app.settings.visible_pages[2],"不能关闭最后一个页面");
@@ -5278,6 +5583,123 @@ fn timer_counts_elapsed_time_after_sleep() {
     h.t += 60.0;
     h.frame(vec![]);
     assert!(h.app.pomo.remaining < 61.0, "挂起恢复后必须补算实际流逝时间");
+}
+
+#[test]
+#[cfg(windows)]
+fn shelf_tools_only_packages_selected_files_and_keeps_duplicate_names() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let dir=crate::model::config_dir();
+    for (subdir,text) in [("一","first"),("二","skip"),("三","last")] {
+        std::fs::create_dir_all(dir.join(subdir)).unwrap();
+        let file=dir.join(subdir).join("素材.txt");
+        std::fs::write(&file,text).unwrap();
+        h.app.shelf.add(&file).unwrap();
+    }
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.hover(H::local(210.0,70.0),1.0);
+    h.click_text(crate::tr!("文件处理","Tools"));
+    h.frame(vec![]);
+    assert_eq!(h.app.shelf_tools.selection.as_ref().unwrap().len(),3);
+    h.click(H::local(210.0,54.0));
+    h.frame(vec![]);
+    assert_eq!(h.app.shelf_tools.selection.as_ref().unwrap().len(),2);
+    assert_eq!(h.app.shelf.items.len(),3);
+    h.click_text(crate::tr!("打包 2","ZIP 2"));
+    for _ in 0..200 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.frame(vec![]);
+        if h.app.shelf.items.len()==4 {break;}
+    }
+    assert_eq!(h.app.shelf.items.len(),4);
+    assert_eq!(crate::model::Shelf::load().items,h.app.shelf.items);
+    let result=&h.app.shelf.items[3];
+    assert!(result.starts_with(dir.join("岛仔导出")));
+    let mut zip=zip::ZipArchive::new(std::fs::File::open(result).unwrap()).unwrap();
+    assert_eq!(zip.len(),2);
+    for (name,text) in [("素材.txt","first"),("素材 (2).txt","last")] {
+        assert_eq!(std::io::read_to_string(zip.by_name(name).unwrap()).unwrap(),text);
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn shelf_tools_image_actions_fit_and_follow_selection() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let dir=crate::model::config_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name,color) in [("海边",[72,148,209,255]),("夕阳",[253,185,105,255]),("夜色",[75,69,135,255])] {
+        let path=dir.join(format!("{name}.png"));
+        image::RgbaImage::from_pixel(40,30,image::Rgba(color)).save(&path).unwrap();
+        h.app.shelf.items.push(path);
+    }
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.hover(H::local(210.0,70.0),1.0);
+    h.click_text(crate::tr!("文件处理","Tools"));
+    let bounds=|h:&H,key:&str|h.ctx.read_response(egui::Id::new(("card",true,key))).unwrap().rect;
+    for (last,name) in [("shelf-join","shelf-multi"),("shelf-smart","shelf-single")] {
+        h.frame(vec![]);
+        h.frame(vec![]);
+        let mut right=H::local(40.0,0.0).x;
+        for key in ["shelf-back","shelf-all","shelf-zip","shelf-jpeg","shelf-half",last] {
+            let rect=bounds(&h,key);
+            assert!(rect.left()>=right && rect.width()>20.0 && rect.right()<=H::local(378.0,0.0).x,"{key} {rect:?}");
+            right=rect.right();
+        }
+        if let Some(dest)=std::env::var_os("DAOZAI_FEATURE_PREVIEW_DIR").map(std::path::PathBuf::from){
+            std::fs::create_dir_all(&dest).unwrap();
+            let mut preview=H::new();
+            preview.app.shelf.items=h.app.shelf.items.clone();
+            preview.app.shelf_tools.selection=h.app.shelf_tools.selection.clone();
+            preview.app.show_page(crate::app::SHELF_PAGE);
+            shoot_feature(&mut preview,&mut feature_raster(),&dest,name,50,Some(H::local(204.0,20.0)),"2026-11-04");
+        }
+        if last=="shelf-join"{
+            h.click(H::local(141.5,55.0));
+            h.click(H::local(209.5,55.0));
+        }
+    }
+    h.app.shelf_tools.selection=None;
+    for count in 0..=7 {
+        h.app.shelf.items=(0..count).map(|i|dir.join(format!("图片{i}.png"))).collect();
+        h.frame(vec![]);
+        h.frame(vec![]);
+        if count==0 {
+            assert!(h.ctx.read_response(egui::Id::new(("card",true,"shelf-tools"))).is_none());
+            continue;
+        }
+        let tools=bounds(&h,"shelf-tools");
+        let clear=bounds(&h,"shelf-clear");
+        assert!(tools.right()<clear.left());
+        if count==1 {
+            let smart=bounds(&h,"shelf-smart");
+            assert!(tools.right()<smart.left() && smart.right()<clear.left());
+        }
+        if count>5 {
+            let counter=h.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text().contains("1–5 /")=>Some(t.visual_bounding_rect()),
+                _=>None,
+            }).unwrap();
+            assert!(tools.right()<counter.left() && counter.right()<clear.left());
+        }
+    }
+}
+
+#[test]
+fn shelf_tools_only_animates_nearby_files() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.shelf.items=(0..1000).map(|i|crate::model::config_dir().join(format!("素材{i}.png"))).collect();
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.hover(H::local(210.0,70.0),1.0);
+    h.app.shelf_first=955;
+    h.hover(H::local(210.0,70.0),1.5);
+    assert!(h.app.shelf_x.len()<=11);
+    for path in &h.app.shelf.items[955..960] {
+        assert!(h.app.shelf_x[path].settled(68.0));
+    }
 }
 
 #[test]
@@ -7992,6 +8414,111 @@ fn code_copy_confirmation_stays_below_the_island_and_does_not_capture_hover() {
 }
 
 #[test]
+#[cfg(windows)]
+fn smart_shelf_receipt_alert_requires_one_matching_task_and_click() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for (attached, duplicate) in [(true,false),(true,true),(false,false)] {
+        let mut h=H::new();
+        let path=crate::model::config_dir().join("电影票.png");
+        let mut task=crate::model::TodoItem::new("海边的灯塔");
+        task.source_image=attached.then(||path.clone());
+        task.due=Some("2026-10-28 09:40".into());
+        h.app.todos.items.push(task);
+        if duplicate {h.app.todos.items.push(crate::model::TodoItem::new("海边的灯塔"));}
+        for _ in 0..60 {h.frame(vec![]);}
+        assert!(!h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Reveal(_)|crate::app::Cmd::Open(_))));
+        if attached && !duplicate {
+            h.click_text("定位原图");
+            assert!(h.cmds.contains(&crate::app::Cmd::Reveal(path)));
+            assert!(h.app.notice.is_none());
+        } else {
+            h.click_notice_badge();
+            assert!(!h.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="定位原图")));
+            h.click_text("查看");
+            assert_eq!(h.app.page(),crate::app::TODO_PAGE);
+        }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn smart_shelf_errors_clear_when_changing_tabs() {
+    use crate::shelf_smart::SmartShelf;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.clipboard_history=true;
+    h.app.show_page(crate::app::SHELF_PAGE);
+    for tab in [0usize,1] {
+        let (sender,result)=std::sync::mpsc::channel();
+        drop(sender);
+        h.app.shelf_tab=tab;
+        h.app.smart_shelf=SmartShelf::Working{
+            result,_active:std::sync::Arc::new(()),start:std::time::Instant::now(),tab,action:None,
+        };
+        h.hover(H::local(300.,60.),0.8);
+        assert!(matches!(h.app.smart_shelf,SmartShelf::Error(..)));
+        let target=h.ctx.read_response(egui::Id::new(("card",true,("shelf-tab",1-tab)))).unwrap().rect;
+        h.click(target.center());
+        h.frame(vec![]);
+        assert_eq!(h.app.shelf_tab,1-tab);
+        assert!(matches!(h.app.smart_shelf,SmartShelf::Idle));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn smart_shelf_asks_before_sending_and_returns_the_full_result() {
+    use crate::shelf_smart::SmartShelf;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.app.settings.clipboard_history=true;
+    h.app.show_page(crate::app::SHELF_PAGE);
+    h.app.shelf_tab=1;
+    for label in ["译成中文","英文润色"] {
+        h.app.smart_shelf=SmartShelf::Review{text:"Hello".into(),title:"Hello".into(),due:None,path:None};
+        h.hover(H::local(300.,60.),0.8);
+        h.click_text(label);
+        h.frame(vec![]);
+        assert!(!h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="发送")));
+        let SmartShelf::Confirm{action,text}=std::mem::take(&mut h.app.smart_shelf) else {panic!("需要确认后才能发送");};
+        assert_eq!(text,"Hello");
+        let full="海边的灯塔亮起来了。\n".repeat(12);
+        h.app.smart_shelf=SmartShelf::Output{action,text:full.clone(),offsets:vec![0]};
+        h.frame(vec![]);
+        h.click_text("›");
+        h.frame(vec![]);
+        assert!(matches!(&h.app.smart_shelf,SmartShelf::Output{offsets,..} if offsets.len()==2));
+        h.click_text("复制全文");
+        assert!(h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Copy(t) if t==&full)));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn smart_shelf_stages_image_task_until_explicit_save() {
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let path=crate::model::config_dir().join("演示票.png");
+    let due=String::from("2029-01-25 19:30");
+    for save in [false,true] {
+        h.app.show_page(3);
+        h.app.smart_shelf=crate::shelf_smart::SmartShelf::Review{
+            text:"电影票".into(),title:"海边的灯塔".into(),due:Some(due.clone()),path:Some(path.clone())
+        };
+        h.hover(H::local(300.0,60.0),1.0);
+        h.click_text("核对待办");
+        h.hover(H::local(300.0,60.0),0.5);
+        assert!(h.app.task_dialog.is_some()&&h.app.todos.items.is_empty());
+        h.click_text(if save {"保存"}else{"取消"});
+        assert!(h.app.task_dialog.is_none());
+        assert_eq!(h.app.todos.items.len(),usize::from(save));
+    }
+    let saved=crate::model::TodoList::load();
+    assert_eq!(saved.items[0].source_image.as_ref(),Some(&path));
+    assert_eq!(saved.items[0].due.as_ref(),Some(&due));
+}
+
+#[test]
 fn adding_todos_keeps_typing_focus_and_leaves_reminders_optional() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();h.app.show_page(4);h.hover(H::local(300.0,60.0),1.0);
@@ -8558,7 +9085,7 @@ fn draw_page_management(h:&mut H,events:Vec<egui::Event>){
     let output=std::sync::Arc::new(Mutex::new(None));let capture=output.clone();h.t+=0.02;let time=h.t;
     egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
         let id=viewport.ids.this;
-        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1500.0))),time:Some(time),events:events.clone(),viewports:std::iter::once((id,egui::ViewportInfo::default())).collect(),..Default::default()};
+        let raw=egui::RawInput{viewport_id:id,screen_rect:Some(Rect::from_min_size(Pos2::ZERO,egui::vec2(690.0,1700.0))),time:Some(time),events:events.clone(),viewports:std::iter::once((id,egui::ViewportInfo::default())).collect(),..Default::default()};
         *capture.lock().unwrap()=Some(ctx.run(raw,|ctx|(viewport.viewport_ui_cb)(ctx)));
     });
     let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));
@@ -8754,7 +9281,7 @@ fn page_management_resident_switches_follow_their_modules(){
     h.app.settings.show_clock=true;
     h.app.settings.show_battery=true;
     h.app.settings.show_weather=true;
-    h.app.settings.visible_pages=[true;12];
+    h.app.settings.visible_pages.fill(true);
     h.app.settings.show_bluetooth=false;
     h.app.quota.config.compact=true;
     h.app.quota.config.save();
@@ -8996,13 +9523,13 @@ fn calendar_sync_result_does_not_enqueue_another_sync() {
 fn page_order_persists_and_controls_navigation() {
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     let mut h=H::new();
-    h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,9,10,11];
+    h.app.settings.page_order=[5,2,0,1,3,4,6,7,8,11,9,10,12];
     h.app.settings.save();
     let settings=crate::model::Settings::load();
-    assert_eq!(settings.page_order,[5,2,0,1,3,4,6,7,8,9,10,11]);
+    assert_eq!(settings.page_order,[5,2,0,1,3,4,6,7,8,11,9,10,12]);
     let restarted=App::new(&h.ctx,Options{fetch_lyrics:false,pet_idle:1e9});
     assert_eq!(restarted.page(),5);
-    for page in [1,3,4,6,7,8,9,10,11] {h.app.set_page_visible(page,false);}
+    for page in [1,3,4,6,7,8,9,10,11,12] {h.app.set_page_visible(page,false);}
     h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
     for expected in [5,2,0] {
         h.click(H::local(398.0,68.0));
@@ -9015,7 +9542,7 @@ fn page_order_persists_and_controls_navigation() {
     assert_eq!(h.app.page,5);
     for invalid in ["0,0,1,2,3,4,5,6","8,1,2,3,4,5,6,7","0,1","invalid"] {
         std::fs::write(crate::model::config_dir().join("settings.txt"),format!("page_order={invalid}\n")).unwrap();
-        assert_eq!(crate::model::Settings::load().page_order,[0,1,2,3,4,5,6,7,8,9,10,11]);
+        assert_eq!(crate::model::Settings::load().page_order,[0,1,2,3,4,5,6,7,8,11,9,10,12]);
     }
 }
 
@@ -9042,9 +9569,9 @@ fn page_order_drag_applies_on_release_and_saves() {
     draw(&mut h,vec![egui::Event::PointerMoved(from),button(from,true)]);
     draw(&mut h,vec![egui::Event::PointerMoved(from+egui::vec2(0.0,10.0))]);
     draw(&mut h,vec![egui::Event::PointerMoved(to)]);
-    assert_eq!(h.app.settings.page_order,[0,1,2,3,4,5,6,7,8,9,10,11]);
+    assert_eq!(h.app.settings.page_order,[0,1,2,3,4,5,6,7,8,11,9,10,12]);
     draw(&mut h,vec![button(to,false)]);
-    assert_eq!(h.app.settings.page_order,[1,2,0,3,4,5,6,7,8,9,10,11]);
+    assert_eq!(h.app.settings.page_order,[1,2,0,3,4,5,6,7,8,11,9,10,12]);
     assert_eq!(crate::model::Settings::load().page_order,h.app.settings.page_order);
 }
 
@@ -9054,8 +9581,9 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
     let mut h=H::new();
     h.app.open_settings();
     h.app.settings.skin=crate::model::Skin::GlassDark;
+    h.app.set_page_visible(crate::app::MAIL_PAGE,true);
     h.ctx.set_embed_viewports(false);
-    for (width,scale) in [(800.0,1.0),(600.0,2.0),(690.0,1.25)] {
+    for (width,scale) in [(800.0,1.0),(600.0,1.5),(600.0,2.0),(690.0,1.25)] {
         let output=std::sync::Arc::new(Mutex::new(None));
         let capture=output.clone();
         egui::Context::set_immediate_viewport_renderer(move|ctx,mut viewport|{
@@ -9065,7 +9593,7 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
             *capture.lock().unwrap()=Some(ctx.run(input,|ctx|(viewport.viewport_ui_cb)(ctx)));
         });
         // 皮肤与大小在「外观」，位置微调在「位置」。
-        for (tab,labels) in [(0,vec!["全屏时隐藏","游戏全屏防误触"]),(crate::extras::SETTINGS_TAB_APPEARANCE,vec!["经典","奶油","毛玻璃·浅","毛玻璃·深","悬浮云","恢复默认"]),(crate::extras::SETTINGS_TAB_POSITION,vec!["恢复居中"])] {
+        for (tab,labels) in [(7,vec!["打开","已开启"]),(0,vec!["全屏时隐藏","游戏全屏防误触"]),(crate::extras::SETTINGS_TAB_APPEARANCE,vec!["经典","奶油","毛玻璃·浅","毛玻璃·深","悬浮云","恢复默认"]),(crate::extras::SETTINGS_TAB_POSITION,vec!["恢复居中"])] {
         h.app.settings_tab=tab;
         for _ in 0..3 {let _=h.ctx.run(Default::default(),|ctx|h.app.settings_ui(ctx,false));}
         let frame=output.lock().unwrap().take().unwrap();
@@ -9073,6 +9601,16 @@ fn general_settings_controls_fit_when_resizing_to_minimum_width() {
             let shape=frame.shapes.iter().find(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()==label))
                 .unwrap_or_else(||panic!("窗口宽 {width} 时缺少控件 {label}"));
             assert!(shape.clip_rect.contains_rect(shape.shape.visual_bounding_rect()),"窗口宽 {width} 时 {label} 被裁切");
+        }
+        if tab==7 {
+            let text_rect=|label:&str|frame.shapes.iter().find_map(|s|match &s.shape {
+                egui::Shape::Text(t) if t.galley.text()==label=>Some(t.visual_bounding_rect()),_=>None,
+            }).unwrap();
+            let description=text_rect("新邮件提醒与验证码；岛上歌词模式显示右侧图标");
+            let chip=text_rect("已开启");
+            let button=text_rect("打开");
+            assert!(description.right()+8.0<=chip.left() && chip.right()<button.left() && button.right()<width,
+                "窗口宽 {width}，缩放 {scale}：说明 {description:?}、状态 {chip:?}、按钮 {button:?} 应各自完整可见");
         }
         for shape in &frame.shapes {
             if let egui::Shape::Rect(r)=&shape.shape {
@@ -10572,6 +11110,67 @@ fn shoot_feature(h:&mut H,raster:&mut crate::preview_raster::Raster,dest:&std::p
 }
 
 #[test]
+#[ignore="按需导出时光岛的日落和阵雨画面"]
+fn time_island_gallery(){
+    use chrono::TimeZone;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let dest=std::path::PathBuf::from(std::env::var_os("DAOZAI_FEATURE_PREVIEW_DIR").unwrap());
+    std::fs::create_dir_all(&dest).unwrap();
+    let mut h=H::new();
+    // 点击刻度和导出画面必须使用同一天。
+    h.calendar_date=("2026-11-04","11月4日 周三");
+    let start=chrono::Local.with_ymd_and_hms(2026,11,4,9,0,0).single().unwrap().timestamp();
+    let hours=(0..12).map(|i|crate::weather::Hour{at:start+3600*i,hour:9+i as u32,code:Some(if i<9 {2}else{80}),temp:Some(24.-i as f32/2.),rain:Some(if i<9 {10}else{80}),day:i<9,..Default::default()}).collect();
+    h.app.weather.snapshot=Some(crate::weather::Snapshot{hourly:hours,place:"杭州".into(),..Default::default()});
+    h.app.todos.items.push(crate::model::TodoItem{due:Some("2026-11-04 18:30".into()),..crate::model::TodoItem::new("出门聚餐")});
+    h.app.show_page(crate::app::TIME_ISLAND_PAGE);
+    let mut raster=feature_raster();
+    let mut draw=|h:&mut H,name|shoot_feature(h,&mut raster,&dest,name,50,Some(H::local(180.,80.)),"2026-11-04");
+    draw(&mut h,"time-now");
+    h.app.settings.time_island_shortcut=Some(crate::app::CALENDAR_PAGE);
+    for (x,name) in [(286.,"time-sunset"),(316.,"time-rain")]{
+        h.click(H::local(x,182.));
+        draw(&mut h,name);
+    }
+    use crate::model::Skin;
+    for (skin,name) in [(Skin::Cream,"time-cream"),(Skin::GlassLight,"time-light"),(Skin::GlassDark,"time-dark"),(Skin::DeepSea,"time-deep"),(Skin::Fluid,"time-fluid"),(Skin::GlassLens,"time-lens"),(Skin::StarRain,"time-stars")] {
+        h.app.settings.skin=skin;
+        draw(&mut h,name);
+    }
+    h.app.settings.skin=Skin::Cream;
+    h.click(H::local(286.,182.));
+    draw(&mut h,"time-cream-dusk");
+    h.app.settings.island_shape=crate::model::IslandShape::Pill;
+    draw(&mut h,"time-pill");
+    h.app.settings.skin=Skin::Cream;
+    h.click(H::local(349.,51.));
+    draw(&mut h,"time-demo");
+    h.click(H::local(75.,133.));
+    draw(&mut h,"time-agenda");
+    h.click(H::local(345.,55.));
+    h.click(H::local(335.,182.));
+    draw(&mut h,"time-snow");
+    h.app.settings.skin=Default::default();
+    h.app.settings.island_shape=Default::default();
+    for (i,name) in [(11,"snow-cap"),(3,"fog"),(8,"thunder"),(6,"sunset")] {
+        h.click(H::local(53.5+i as f32*26.,235.));
+        draw(&mut h,name);
+    }
+    if let Some(dir)=std::env::var_os("DAOZAI_MOTION_PREVIEW_DIR") {
+        let dir=std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        h.click(H::local(168.,182.));
+        for i in 0..76 {
+            let x=match i { 0..=20=>168., 21..=36=>168.+(i-20) as f32*2.6, 37..=56=>209.5, 57..=67=>209.5+(i-56) as f32*14.6,_=>370. };
+            let drag=matches!(i,21..=36|57..=67);
+            if drag {h.click(H::local(x,182.));}
+            let pos=if drag {H::local(x,182.)} else {H::local(195.,25.)};
+            shoot_feature(&mut h,&mut raster,&dir,&format!("frame-{i:02}"),if drag{2}else{5},Some(pos),"2026-11-04");
+        }
+    }
+}
+
+#[test]
 #[ignore="按需导出每周待办与剪贴板的实际画面"]
 fn feature_gallery(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -11772,7 +12371,7 @@ fn time_settings_persist_and_reject_unknown_zone() {
     // 8 页时代的配置：页序自动补上新页面，页面开关保留且新页默认开启。
     std::fs::write(crate::model::config_dir().join("settings.txt"),"visible_pages=10111111\npage_order=5,2,0,1,3,4,6,7\n").unwrap();
     let eight=crate::model::Settings::load();
-    assert_eq!(eight.page_order,[5,2,0,1,3,4,6,7,8,9,10,11]);
+    assert_eq!(eight.page_order,[5,2,0,1,3,4,6,7,8,9,10,11,12]);
     assert!(eight.visible_pages[8],"新增的天气页默认开启");
     assert!(eight.visible_pages[10],"新增的无线设备页默认开启");
     assert!(eight.visible_pages[11],"新增的世界时钟页默认开启");
@@ -12947,13 +13546,14 @@ fn background_services_follow_the_module_switch(){
 
 #[test]
 fn every_module_settings_tab_maps_to_its_page(){
-    let titles=["通用","音乐","专注","健康","待办","置物","消息提醒","邮箱","日程","关于","页面管理","AI 额度","天气","外观","位置","系统性能","无线设备","插件","插件详情","世界时钟"];
+    let titles=["通用","音乐","专注","健康","待办","置物","消息提醒","邮箱","日程","关于","页面管理","AI 额度","天气","外观","位置","系统性能","无线设备","插件","插件详情","时光岛","世界时钟"];
     let mut pages:Vec<_>=(0..titles.len()).filter_map(crate::extras::settings_tab_module).collect();
     for tab in 0..titles.len() {
         if let Some(page)=crate::extras::settings_tab_module(tab) {assert!(crate::app::PAGE_NAMES[page].chars().next()==titles[tab].chars().next(),"{} ↔ {}",titles[tab],crate::app::PAGE_NAMES[page]);}
     }
     pages.sort();assert_eq!(pages,(0..crate::app::PAGE_NAMES.len()).collect::<Vec<_>>(),"每个功能页面各有一个设置分页");
     assert_eq!(crate::app::PAGE_SETTINGS_TABS[crate::app::BLUETOOTH_PAGE],crate::extras::SETTINGS_TAB_WIRELESS);
+    assert_eq!(crate::app::PAGE_SETTINGS_TABS[crate::app::TIME_ISLAND_PAGE],crate::extras::SETTINGS_TAB_TIME_ISLAND);
 }
 
 

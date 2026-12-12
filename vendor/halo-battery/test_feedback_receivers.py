@@ -477,6 +477,30 @@ class FeedbackReceiversTests(unittest.TestCase):
         self.assertEqual(self.poll(provider, wrong, row(provider, product_string="MCHOSE G87 V2 2.4G")), [])
         self.assertEqual(wrong.writes, [])
 
+    def test_g87_v3_accepts_both_captured_reports_with_firmware_padding(self):
+        provider = readers.Mchose1015KeyboardProvider
+        selected = row(provider, product_string="MCHOSE G87 V3 2.4G")
+        frame = "4D 01 01 14 00 09 00 00 37 38 29 20 03 02 00 00 00 10 02 00 3B 00 0E C9 00 FF D6 FF 23"
+        for tail in ("00 00 23 00 00", "00 00 23 DA 00"):
+            with self.subTest(tail=tail):
+                sample = report(frame + " " + tail, 64)
+                device = FakeDevice((64, 64, 0), [sample])
+                self.assertEqual([(s.name, s.level, s.charging) for s in self.poll(provider, device, selected)],
+                                 [("迈从 G87 V3", 59, False)])
+                self.assertEqual(device.writes, [("output", readers.mchose.make_mc_request())])
+
+        for index, value in ((10, 0x2A), (18, 0), (19, 2), (20, 101), (28, 0)):
+            with self.subTest(index=index):
+                invalid = bytearray(sample)
+                invalid[index] = value
+                if index != 28:
+                    invalid[28] = readers.mchose._mc_xor(invalid[2:28])
+                self.assertEqual(self.poll(provider, FakeDevice((64, 64, 0), [invalid]), selected), [])
+        self.assertIsNone(readers.mchose.parse_mc_info(sample))
+        for model in ("K87 V3", "G98 V3"):
+            other = row(provider, product_string=f"MCHOSE {model} 2.4G")
+            self.assertEqual(self.poll(provider, FakeDevice((64, 64, 0), [sample]), other), [])
+
     def test_g87_v3_runs_through_the_scoped_worker(self):
         provider = readers.Mchose1015KeyboardProvider
         receiver = Receiver(*provider.receiver, r"USB\VID_3837&PID_1015\G87")

@@ -1291,6 +1291,8 @@ impl LocalPlugins {
             }
             page
         };
+        #[cfg(windows)]
+        self.market_file_update_dialog(ui);
         if !self.notice.is_empty() {
             settings_hint(ui, &self.notice);
             ui.add_space(4.0);
@@ -2051,6 +2053,37 @@ impl LocalPlugins {
             self.pending = None;
         } else if close || modal.should_close() {
             self.pending = None;
+        }
+    }
+
+    #[cfg(windows)]
+    fn market_file_update_dialog(&mut self, ui: &egui::Ui) {
+        use crate::extras::{settings_modal_frame, settings_modal_title};
+        let Some((name, version)) = self.market_file_update() else { return };
+        let ctx = ui.ctx();
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::new("plugin-market-file-update"))
+            .frame(settings_modal_frame(ctx))
+            .backdrop_color(Color32::from_black_alpha(110))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                settings_apply_style(ui);
+                cancel = settings_modal_title(ui, &crate::tr!("更新「{name}」到 {version}", "Update {name} to {version}";));
+                settings_hint(ui, crate::tr!(
+                    "新版新增了读取所选文件的功能。更新会保留原有设置和数据，不会给插件授权读取任何文件。之后可在插件设置里单独选择文件。",
+                    "This version adds the ability to read a selected file. Updating keeps existing settings and data and does not grant access to any file. You can choose a file separately in the plugin settings."
+                ));
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let accept = ui.button(crate::tr!("确认更新", "Update")).clicked();
+                    cancel |= ui.button(crate::tr!("取消", "Cancel")).clicked();
+                    accept
+                }).inner
+            });
+        if cancel || modal.should_close() || modal.inner {
+            self.resolve_market_file_update(modal.inner && !cancel);
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
+            ctx.request_repaint();
         }
     }
 

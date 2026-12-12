@@ -1065,10 +1065,17 @@ class MchoseK7V2UltraPlusProvider(_VerifiedReceiverProvider):
         return _read_interrupt_battery(device, mchose.make_mc_request(), mchose.parse_mc_info)
 
 
-def _decode_mchose_1015_keyboard(reply):
+def _decode_mchose_1015_keyboard(reply, is_g87):
+    identity = reply[mchose.MC_HEADER:mchose.MC_HEADER + 4]
+    if identity == b"\x37\x38\x29\x20":
+        if not is_g87 or len(reply) != 64 or reply[3] != 20:
+            return None
+        # G87 V3 的 0x2029 状态页在校验字节之后可能留有上一帧的数据。
+        reply = reply[:mchose.MC_HEADER + reply[3] + 1]
+    elif identity != b"\x37\x38\x23\x20":
+        return None
     payload = mchose.mc_payload(reply)
-    if (payload is None or len(payload) < 20 or payload[:4] != b"\x37\x38\x23\x20"
-            or payload[10] == 0):
+    if payload is None or len(payload) < 20 or payload[10] == 0:
         return None
     return mchose.parse_mc_info(reply)
 
@@ -1094,8 +1101,10 @@ class Mchose1015KeyboardProvider(_VerifiedReceiverProvider):
         return product in self.models and super().matches(row)
 
     def read_selected_collection(self, device, row):
-        self.device_name = self.models[row["product_string"].strip().casefold()]
-        return _read_interrupt_battery(device, mchose.make_mc_request(), _decode_mchose_1015_keyboard)
+        product = row["product_string"].strip().casefold()
+        self.device_name = self.models[product]
+        return _read_interrupt_battery(device, mchose.make_mc_request(),
+                                       lambda reply: _decode_mchose_1015_keyboard(reply, product == "mchose g87 v3 2.4g"))
 
 
 class _SonixKeyboardStatusProvider(_VerifiedReceiverProvider):

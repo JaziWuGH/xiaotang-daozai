@@ -55,6 +55,10 @@ mod mail_reader;
 pub mod mail_manage;
 mod mail_manage_ui;
 pub mod clipboard;
+#[cfg(windows)]
+mod shelf_smart;
+#[cfg(windows)]
+pub use shelf_smart::run_shelf_reader;
 pub mod side_dock;
 mod task_picker;
 pub mod model;
@@ -79,9 +83,12 @@ mod plugin_status_ui;
 mod quota_ui;
 pub mod weather;
 mod weather_ui;
+mod time_island;
 mod weather_source_ui;
 mod qweather;
 mod pages;
+#[cfg(windows)]
+mod shelf_tools;
 mod extras;
 mod pet;
 mod pet_expressions;

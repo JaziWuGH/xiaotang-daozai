@@ -29,7 +29,6 @@ pub const PW: f32 = 419.0; // 展开面板宽
 pub const PH: f32 = 140.0; // 展开面板高
 const NAV_ARROW_X: f32 = 21.0;
 const NAV_ARROW_HIT_RADIUS: f32 = 13.0;
-#[cfg(feature="sdk-js")]
 pub(crate) const STATUS_BODY_MARGIN: f32 = NAV_ARROW_X + NAV_ARROW_HIT_RADIUS + 4.0;
 const PAGE_SHORTCUT_ROW_H: f32 = 24.0;
 pub const MUSIC_PAGE: usize = 0;
@@ -46,6 +45,11 @@ pub const CALENDAR_PAGE: usize = 7;
 pub const WEATHER_PAGE: usize = 8;
 pub const PERFORMANCE_PAGE: usize = 9;
 pub const BLUETOOTH_PAGE: usize = 10;
+pub const TIME_ISLAND_PAGE: usize = 11;
+
+pub(crate) fn test_scenes_enabled()->bool {
+    cfg!(test) || option_env!("DAOZAI_TEST_BUILD")==Some("1")
+}
 pub(crate) const WEATHER_H: f32 = 232.0;
 pub(crate) const CALENDAR_H: f32 = 216.0;
 pub const BAR_W: f32 = 163.0; // 收起药丸宽
@@ -103,15 +107,15 @@ fn pill_shadow(painter:&egui::Painter,rect:Rect,radius:f32,strength:f32){
         painter.rect_filled(r,radius+grow*0.8,Color32::from_black_alpha((255.0*a*strength) as u8));
     }
 }
-pub(crate) const PAGE_NAMES: [&str; 12] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "世界时钟"];
-const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless", "World Clock"];
+pub(crate) const PAGE_NAMES: [&str; 13] = ["音乐", "专注", "健康", "置物架", "待办", "邮箱", "AI 额度", "日程", "天气", "系统性能", "无线设备", "时光岛", "世界时钟"];
+const PAGE_NAMES_ENGLISH: [&str; PAGE_NAMES.len()] = ["Music", "Focus", "Health", "Shelf", "Tasks", "Mail", "AI Usage", "Calendar", "Weather", "Performance", "Wireless", "Time Isle", "World Clock"];
 pub(crate) const PAGE_SHORTCUT_KEYS: [&str; PAGE_NAMES.len()] = [
     "music", "focus", "health", "shelf", "tasks", "mail", "quota", "calendar", "weather",
-    "performance", "wireless", "world-clock",
+    "performance", "wireless", "time-island", "world-clock",
 ];
-/// 世界时钟页在 `visible_pages` / `page_order` 里的下标（排在官方 11 页之后）。
-pub(crate) const WORLD_CLOCK_PAGE: usize = 11;
-pub(crate) const PAGE_SETTINGS_TABS: [usize; 12] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME];
+/// 世界时钟页在 `visible_pages` / `page_order` 里的下标（排在官方 12 页之后）。
+pub(crate) const WORLD_CLOCK_PAGE: usize = 12;
+pub(crate) const PAGE_SETTINGS_TABS: [usize; PAGE_NAMES.len()] = [1,2,3,5,4,7,11,8,12,15,crate::extras::SETTINGS_TAB_WIRELESS,crate::extras::SETTINGS_TAB_TIME_ISLAND,crate::extras::SETTINGS_TAB_TIME];
 
 // ---------- 动效参数 ----------
 /// 移开后等待多久开始收起；这段时间内回来不会收。
@@ -286,6 +290,7 @@ pub enum Cmd {
     SetIslandHotkey { enabled: bool, key: String },
     AddFiles,
     DragFile(PathBuf),
+    DragText(String),
     QuotaRefresh,
     QuotaConnected,
     QuotaChooseFile,
@@ -1051,7 +1056,7 @@ pub struct App {
     page_scroll_area: Option<Rect>,
     page_to_offset: f32,
     page_t0: f64,
-    dots: [Spring; 12],
+    dots: [Spring; PAGE_NAMES.len()],
     wheel_delta: f32,
     pub(crate) content_scroll: Option<(egui::Id, f32)>,
     wheel_at: f64,
@@ -1078,6 +1083,8 @@ pub struct App {
 
     // 置物架
     pub(crate) shelf_scroll: Spring,
+    #[cfg(windows)]
+    pub(crate) shelf_tools: crate::shelf_tools::Tools,
     pub(crate) shelf_first: usize,
     pub(crate) shelf_menu_rect: Option<Rect>,
     pub(crate) shelf_x: HashMap<PathBuf, Spring>,
@@ -1087,6 +1094,10 @@ pub struct App {
     pub(crate) confirm_clear: Option<f64>,
     /// 置物架页的两个分栏：0 = 文件，1 = 剪贴板。
     pub(crate) shelf_tab: usize,
+    #[cfg(windows)]
+    pub(crate) smart_shelf: crate::shelf_smart::SmartShelf,
+    #[cfg(windows)]
+    pub(crate) shelf_api: crate::shelf_smart::ShelfApi,
     pub clipboard: crate::clipboard::Shared,
     pub(crate) clip_first: usize,
     pub(crate) clip_confirm_clear: Option<f64>,
@@ -1244,6 +1255,7 @@ pub struct App {
     pub(crate) quota: crate::quota_ui::State,
     /// 天气页的当前数据与后台拉取状态。
     pub(crate) weather: crate::weather::State,
+    pub(crate) time_island: crate::time_island::State,
     pub(crate) weather_source: crate::weather_source_ui::State,
     pub(crate) updates: crate::updates::State,
     pub(crate) supporters: crate::supporters::State,
@@ -1378,6 +1390,8 @@ impl App {
             drag_a: 0.0,
             drag_saved: None,
             shelf_scroll: Spring::new(0.0, 300.0, 0.9),
+            #[cfg(windows)]
+            shelf_tools: Default::default(),
             shelf_first: 0,
             shelf_menu_rect: None,
             shelf_x: HashMap::new(),
@@ -1385,6 +1399,10 @@ impl App {
             icons: Default::default(), avoidance: Default::default(),
             confirm_clear: None,
             shelf_tab: 0,
+            #[cfg(windows)]
+            smart_shelf: Default::default(),
+            #[cfg(windows)]
+            shelf_api: Default::default(),
             clipboard: crate::clipboard::Shared::new(clipboard_on),
             clip_first: 0,
             clip_confirm_clear: None,
@@ -1467,6 +1485,7 @@ impl App {
             quota: crate::quota_ui::State::load(),
             weather,
             weather_source,
+            time_island: Default::default(),
             updates,
             supporters: crate::supporters::State::new(model::config_dir().join("supporters")),
             performance: Default::default(), resident: Default::default(), resident_power:(None,false),
@@ -2168,6 +2187,7 @@ impl App {
     }
 
     fn expand_page(&mut self) {
+        if !self.open && self.page==TIME_ISLAND_PAGE {self.time_island=Default::default();}
         self.open=true;
         self.tune_opening();
         self.w.target=PW;self.h.target=self.expanded_height();
@@ -2694,6 +2714,7 @@ impl App {
             self.page_from = self.page;
         }
         self.page = page;
+        if page==TIME_ISLAND_PAGE {self.time_island=Default::default();}
         if page==CALENDAR_PAGE {self.request_calendar_month(false);}
         self.page_to_offset = next_offset;
         self.page_t0 = self.t;
@@ -2963,6 +2984,7 @@ impl App {
     }
 
     fn page_content_height(&self)->f32 {
+        if self.page==TIME_ISLAND_PAGE {return crate::time_island::HEIGHT;}
         #[cfg(feature="sdk-js")]
         {
             if let Some(index)=self.page.checked_sub(PAGE_NAMES.len()) {
@@ -3404,6 +3426,8 @@ impl App {
         } else { self.wheel_delta = 0.0; self.swipe_delta = 0.0; }
         // 正在拖音量滑条时别因为光标偏出岛体就把面板收走。
         let volume_dragging=self.music_volume_open && ctx.is_being_dragged(egui::Id::new(("card-drag",true,"m-volume-track")));
+        let time_dragging=self.page==TIME_ISLAND_PAGE
+            && ctx.is_being_dragged(egui::Id::new(("card-drag",true,"island-timeline")));
         if opening_area_hovered && !page_hover && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.hover_lock = true;
         }
@@ -3434,7 +3458,7 @@ impl App {
         }
         let hover_wants_open = (page_hover || self.open && opening_area_hovered) && !self.hover_lock
             && (self.compact_notices() || self.notice.is_none() || self.open);
-        let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || (self.is_editing() && self.open);
+        let want = plugin_notice_detail || self.hold_open || self.hotkey_waiting_for_mouse || hover_wants_open || self.open && on_notice || (self.open && self.t<self.forced_open_until) || self.drag_hot || plugin_drop_hovered || volume_dragging || time_dragging || (self.is_editing() && self.open);
         #[cfg(feature="sdk-js")]
         let want = {
             if crate::plugin_status_ui::plugin_actions_blocked(env) || plugin_notice_detail {
@@ -3489,7 +3513,8 @@ impl App {
         let (offset,messenger_rect,notice_rect)=self.bar_parts(win,panel);
         let panel=panel.translate(offset);
         let cx=panel.center().x;
-        self.update_pet(env,cx,panel.top());
+        let pet_fit=if p<0.3 && self.notice.is_none() && (self.pet_a>0.004 || self.pet_enabled()) {self.resident_fit()}else{1.0};
+        self.update_pet(env,cx+self.resident.position(bar::PET)*pet_fit,panel.top());
         let appear=self.messenger_appear();
         let outside_badge=messenger_rect.filter(|_|appear>0.02);
         let pc = anim::clamp01(p);
@@ -3574,6 +3599,16 @@ impl App {
             let base_slot = if skin == model::Skin::GlassLens { _body_slot } else { None };
             crate::material::Layer::reserve(&painter, ui.max_rect(), body, radius, pc, notch, dock, self.music_artwork.as_ref(), fallback, base_slot)
         });
+        // 风景在标题、导航和装饰下方，拖动时仍能按本帧选中的时刻取色。
+        self.time_island.repaint_after=None;
+        if pc>0.45 && (self.page==TIME_ISLAND_PAGE || self.page_from==TIME_ISLAND_PAGE && self.page_e()<PAGE_TURN_DURATION) {
+            self.time_island.backdrop=Some(crate::time_island::Backdrop{
+                slot:painter.add(egui::Shape::Noop),rect:panel,radius,dock,
+                shoulder:(!pill).then_some((flare,flare_h)),palette,
+                translucent:skin.is_glass() || self.glassy() || skin.has_animated_surface()
+                    || matches!(skin,model::Skin::GlassLens|model::Skin::Fluid),
+            });
+        }
         if lifted > 0.01 {self.paint_lift_halo(&painter, body, flare, flare_h, radius, lifted.min(1.0));}
         let arrival=1.0-smoothstep(0.0,0.12,(self.t-self.crossed_at) as f32);
         if self.seam_guide>0.01 || arrival>0.0 {
@@ -3686,8 +3721,7 @@ impl App {
         if pet_alpha>0.004 && !minimal_pill {
             let y=(h.min(self.base_size().1)-BAR_H).max(0.0)/2.0;
             // 吉祥物跟随皮肤换色：浅色底上变成深色版本，保持清晰。
-            let fit=if self.notice.is_some(){1.0}else{self.resident_fit()};
-            self.pet.draw(&base.scaled(cx-origin.x,15.0,fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
+            self.pet.draw(&base.scaled(cx-origin.x,15.0,pet_fit).shifted(0.0,y).faded(pet_alpha),cx-origin.x+self.resident.position(bar::PET),self.t,palette);
         }
         let previous_scroll=self.content_scroll.take();
         self.todo_input_rect = None;
@@ -3809,7 +3843,11 @@ impl App {
             && (self.water_view_t.target != self.water_view as f32 || !self.water_view_t.settled(1.0));
         let scrolling=previous_scroll.zip(self.content_scroll).is_some_and(|((old_id,old_y),(id,y))| old_id==id && old_y!=y);
         let resizing=!self.w.settled(PW) || !self.h.settled(self.expanded_height());
-        let shelf_scrolling=self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
+        #[cfg(windows)]
+        let shelf_visible=matches!(self.smart_shelf,crate::shelf_smart::SmartShelf::Idle);
+        #[cfg(not(windows))]
+        let shelf_visible=true;
+        let shelf_scrolling=shelf_visible && self.open && self.page==3 && self.shelf_tab==0 && !self.shelf.items.is_empty()
             && (self.shelf_scroll.target!=self.shelf_first as f32 || !self.shelf_scroll.settled(1.0)
                 || self.shelf_x.values().any(|s|!s.settled(68.0)));
         let pet_fading=self.pet_a>0.001 && self.pet_a<0.999;
@@ -3872,6 +3910,9 @@ impl App {
         let repaint_after=repaint_after
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
+        let repaint_after=if self.open && self.page==TIME_ISLAND_PAGE {
+            repaint_after.min(self.time_island.repaint_after.unwrap_or(Duration::MAX))
+        } else { repaint_after };
         #[cfg(feature="sdk-js")]
         let repaint_after=if pet_visible {
             repaint_after.min(self.pet.body_frame_delay().unwrap_or(std::time::Duration::MAX))
@@ -4236,9 +4277,8 @@ impl App {
     /// 展开面板，让旁边的未读胶囊露出来。
     pub(crate) fn reveal_unread(&mut self){
         self.notice=None;
-        self.open=true; self.forced_open_until=self.t+4.0;
-        self.tune_opening();
-        self.w.target=PW;self.h.target=self.expanded_height();
+        self.expand_page();
+        self.forced_open_until=self.t+4.0;
     }
     fn notice_rect(&self,panel:Rect)->Option<Rect>{
         if !self.compact_notices(){return None;}
@@ -4694,10 +4734,7 @@ impl App {
             let since = *self.hover_since.get_or_insert(t);
             let intent = self.settings.expand_speed.hover_delay(self.effective_minimal());
             if !self.open && (self.drag_hot || t - since >= intent) {
-                self.open = true;
-                self.tune_opening();
-                self.w.target = PW;
-                self.h.target = self.expanded_height();
+                self.expand_page();
                 if self.drag_hot {
                     // 拖入不等缓冲，直接给一点初速度，30 ms 内就能看到形变
                     self.w.vel = self.w.vel.max(600.0);
@@ -5023,7 +5060,6 @@ impl App {
     }
 
     fn update_pet(&mut self, env: &Env, cx: f32, top:f32) {
-        let cx=cx+self.resident.position(bar::PET);
         let idle = self.idle_for();
         if self.pet.last_idle >= self.opts.pet_idle && idle < 1.0
             && matches!(self.pet.state, PetState::Dozing | PetState::Sleeping) {
@@ -5031,7 +5067,8 @@ impl App {
         }
         self.pet.last_idle = idle;
         self.pet.hovered = env.cursor.is_some_and(|p| (p.x-cx).abs() <= BAR_W/2.0+24.0 && (top..top+70.0).contains(&p.y));
-        self.pet.worried = self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging || env.network == Some(false);
+        let low_battery=self.settings.show_battery && env.battery.is_some_and(|v|v<=20) && !env.charging;
+        self.pet.worried = low_battery || env.network == Some(false);
         let allowed = self.pet_enabled();
         if !allowed { self.pet.reaction = None; self.pet.waking_until = 0.0; self.pet.expressions.clear(); }
         let available = allowed && !self.open && !self.drag_hot;
@@ -5040,7 +5077,14 @@ impl App {
         let visible = available && self.pet_a > 0.7 && self.progress() < 0.1;
         self.pet.advance(self.dt, visible);
         let state = self.pet_state();
-        let gaze = env.cursor.map(|p| [((p.x-cx)/28.0).clamp(-3.0,3.0), ((p.y-top-15.0)/40.0).clamp(-1.0,1.5)])
+        let temperatures=if allowed && self.settings.performance_temperature && self.module_on(PERFORMANCE_PAGE) {
+            [self.performance.latest.cpu_temp,self.performance.latest.gpu_temp]
+        }else{[None,None]};
+        self.pet.environment(low_battery,temperatures,self.current_hour);
+        let speed=self.drag_glide.filter(|_|available && bar::animations_enabled())
+            .map_or(0.0,|glide|glide.vel/model::ISLAND_OFFSET_MAX as f32);
+        self.pet.follow_drag(speed,self.dt);
+        let gaze = env.cursor.map(|p| crate::pet::pointer_gaze(p.x-cx,p.y-top-15.0))
             .unwrap_or([(self.t as f32 * 0.35).sin()*0.8, 0.0]);
         self.pet.step(state, self.t, self.dt, gaze, visible);
     }
@@ -5272,6 +5316,7 @@ impl App {
             // 详情页的标题带返回箭头，由页面自己画。
             BLUETOOTH_PAGE if self.wireless_focus.is_some() && self.wireless_devices.len()>1 => return,
             BLUETOOTH_PAGE => (crate::tr!("无线", "Wireless "), crate::tr!("设备", "Devices"), theme::CYAN),
+            TIME_ISLAND_PAGE => (crate::tr!("时光", "Time "), crate::tr!("岛", "Isle"), theme::CYAN),
             _ => (crate::tr!("岛仔", "Daozai "), crate::tr!("设置", "Settings"), theme::WHITE),
         };
         let wa = c.text(15.0, base, a, size::TITLE, W::Bold, theme::WHITE, H::Left);
@@ -5329,8 +5374,8 @@ impl App {
         // 图标和页码点共用底部一行，按可见页面的数量整体居中。
         let dots_width = pages.iter().copied().map(dot_width).sum::<f32>() * dot_scale
             + gap * (pages.len() - 1) as f32;
-        let shortcut_slot = 26.0;
-        let group_gap = 14.0;
+        let shortcut_slot = if pages.len()>=12 {25.0}else{26.0};
+        let group_gap = if pages.len()>=12 {10.0}else{14.0};
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
         let mut x = (PW - dots_width - shortcut_width) / 2.0;
         let mut clicked = None;
@@ -5528,6 +5573,7 @@ impl App {
             6 => self.page_quota(c,&actions),
             PERFORMANCE_PAGE => self.page_performance(c),
             8 => self.page_weather(c,&actions,env,cmds),
+            TIME_ISLAND_PAGE => self.page_time_island(c,&actions,env,cmds),
             BLUETOOTH_PAGE => self.page_wireless(c,env),
             CALENDAR_PAGE => self.page_calendar(c,header,env),
             WORLD_CLOCK_PAGE => self.page_world_clock(c,env),
@@ -5708,6 +5754,8 @@ impl App {
             self.clipboard.set_enabled(self.clipboard_active());
         }
         self.shelf_scroll.target = self.shelf_first as f32;
+        #[cfg(windows)]
+        self.poll_shelf_tools();
         self.shelf_scroll.step(dt);
         if let Some(at) = self.confirm_clear {
             if self.t - at > 3.0 {
@@ -5898,6 +5946,12 @@ impl App {
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {
         if !self.settings.visible_pages[3] || files.is_empty() { return; }
+        self.shelf_tab = 0;
+        #[cfg(windows)]
+        {
+            self.shelf_tools.selection = None;
+            self.smart_shelf = Default::default();
+        }
         self.drag_hot = false;
         self.drag_departing = false;
         self.drag_saved = None;
@@ -5911,10 +5965,9 @@ impl App {
                 duplicate+=1;
                 continue;
             }
-            if self.shelf.add(&p).is_ok() {
-                self.shelf_born.insert(p.clone(), self.t);
-                added += 1;
-            }else{failed+=1;}
+            self.shelf_born.insert(p.clone(), self.t);
+            self.shelf.items.push(p);
+            added += 1;
         }
         let message=if added==0 && failed==0 {
             if duplicate==1{crate::tr!("该文件已在置物架中", "This file is already on the shelf").into()}else{crate::tr!("这些文件已在置物架中", "These files are already on the shelf").into()}
@@ -5928,6 +5981,8 @@ impl App {
         };
         self.say(message);
         if added>0 {
+            // 同一批拖入只写一次清单。
+            self.shelf.save();
             self.pet.react(PetState::Happy);
             self.shelf_first = self.shelf.items.len().saturating_sub(5);
         }

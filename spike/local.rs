@@ -198,6 +198,8 @@ struct Manifest {
     capabilities: Vec<String>,
     data_version: u32,
     permissions: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    source_file_optional: bool,
     #[cfg(windows)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     write_sources: Vec<source_write::WriteSource>,
@@ -637,6 +639,11 @@ impl Manifest {
         self.source_kind().is_some()
     }
 
+    // File authorization remains separate; this only controls rendering without a ready source.
+    fn requires_ready_source(&self) -> bool {
+        self.requires_read_source() && !self.source_file_optional
+    }
+
     /// 这个插件的输出落在哪些位置，由能力表从能力和归属算出。
     fn surfaces(&self) -> Vec<Surface> {
         capabilities::check(&self.runtime, &self.owner, &self.capabilities).unwrap_or_default()
@@ -703,6 +710,9 @@ impl Manifest {
                 .all(|v| v.parse::<u32>().is_ok_and(|n| n.to_string() == v))
         {
             return Err(fail("请核对插件 ID、作者、版本和 API 版本"));
+        }
+        if m.source_file_optional && m.source_kind() != Some(SourceKind::File) {
+            return Err(fail("sourceFileOptional 仅用于 source.read: file"));
         }
         let min_refresh = m.min_refresh_seconds();
         if !(min_refresh..=86400).contains(&m.refresh_seconds) {
@@ -1333,7 +1343,7 @@ impl Package {
         let invocation = call.prepare(&mut input);
         let invocation = if track_form { interactions::ACTION_WITH_FORM_READS } else { invocation };
         let mocked_ready = mock.and_then(|mock| mock.apply(&mut input));
-        let ready = !require_source || mocked_ready.unwrap_or(source_ready);
+        let ready = !self.manifest.requires_ready_source() || mocked_ready.unwrap_or(source_ready);
         let raw = devtools::run_script(
             self.source.as_bytes(), &self.manifest.entry, input.to_string(), invocation, logs,
         )?;
@@ -1580,6 +1590,8 @@ pub struct LocalPlugins {
     #[cfg(windows)]
     market_job: Option<market_state::MarketJob>,
     #[cfg(windows)]
+    market_file_update: Option<market_state::PendingFileUpdate>,
+    #[cfg(windows)]
     market_favorites: BTreeMap<String, String>,
     #[cfg(windows)]
     market_browse_preferences: MarketBrowsePreferences,
@@ -1638,6 +1650,8 @@ impl LocalPlugins {
             official_market: Default::default(),
             #[cfg(windows)]
             market_job: None,
+            #[cfg(windows)]
+            market_file_update: None,
             #[cfg(windows)]
             market_favorites: Default::default(),
             #[cfg(windows)]
@@ -2775,6 +2789,7 @@ impl LocalPlugins {
                 let package = r.package.as_ref().unwrap();
                 if matches!(&call, Call::Refresh)
                     && package.manifest.is_status_page()
+                    && package.manifest.requires_ready_source()
                     && matches!(&source, SourceInput::Offline | SourceInput::OfflineWithReason { .. })
                 {
                     return Ok(Rendered::StatusOffline);
@@ -3006,7 +3021,7 @@ impl LocalPlugins {
             }
             Some(Ok(_)) => (None, StatusHealth::Stale),
             Some(Err(health)) => (None, *health),
-            None if package.manifest.requires_read_source() && record.source_grant().is_none() => {
+            None if package.manifest.requires_ready_source() && record.source_grant().is_none() => {
                 (None, StatusHealth::Unconfigured)
             }
             None if self.errors.get(id).is_some_and(|error| error.starts_with("插件画面有误")) => {

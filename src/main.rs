@@ -1421,6 +1421,10 @@ impl eframe::App for Shell {
                     #[cfg(windows)] if let Err(e)=daozai::system::drag_file(&p){self.app.say(daozai::tr!("无法拖出文件：{}", "Could not drag out the file: {}";e.code()));}
                     ctx.input_mut(|i| i.pointer=Default::default());
                 },
+                Cmd::DragText(text)=>{
+                    #[cfg(windows)] if let Err(e)=daozai::system::drag_text(&text){self.app.say(daozai::tr!("无法拖出文字：{}", "Could not drag out the text: {}";e.code()));}
+                    ctx.input_mut(|i| i.pointer=Default::default());
+                },
                 Cmd::DisconnectNotifications=>{#[cfg(windows)]{self.incoming=None;self.app.settings.read_notifications=false;self.app.settings.save();self.app.listener_status=daozai::tr!("已断开，不再读取 Windows 通知", "Disconnected from Windows notifications").into();}},
                 Cmd::Reveal(p)=>{let _=daozai::child_process::spawn(std::process::Command::new("explorer.exe").arg(format!("/select,{}",p.display())));},
                 Cmd::QuotaChooseFile=>{
@@ -1865,6 +1869,12 @@ mod open_path_tests {
 }
 
 fn main() -> std::process::ExitCode {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).is_some_and(|arg| arg == "--shelf-read") {
+        let Some(path) = std::env::args_os().nth(2) else { return std::process::ExitCode::FAILURE };
+        daozai::run_shelf_reader(std::path::Path::new(&path));
+        return std::process::ExitCode::SUCCESS;
+    }
     #[cfg(windows)]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--mcp") {
         return match daozai::mcp::run_stdio() {

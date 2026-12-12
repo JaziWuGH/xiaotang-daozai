@@ -18,7 +18,7 @@ const MAX_SIZE: u64 = 96 * 1024 * 1024;
 const RECEIPT: &str = "component.json";
 const CHOICE: &str = "enabled";
 const TEST_FEED: &str = "wireless-battery-test.json";
-const BUNDLED_VERSION: &str = "1.19.14";
+const BUNDLED_VERSION: &str = "1.19.16";
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -651,13 +651,14 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let install = |bytes: &[u8], version| prepare_local_component(&directory, &cancel, Some((bytes, version)))
             .unwrap().install(&directory).unwrap();
-        let (old, _) = install(b"old", [1, 19, 10]);
-        let (new, version) = install(b"new", [1, 19, 14]);
+        let (old, _) = install(b"old", [1, 19, 14]);
+        let bundled = component_version(BUNDLED_VERSION).unwrap();
+        let (new, version) = install(b"new", bundled);
         assert_ne!(old, new);
-        assert_eq!(version, Some([1, 19, 14]));
+        assert_eq!(version, Some(bundled));
         assert_eq!(fs::read(&new).unwrap(), b"new");
         let (path, version) = install(b"older bundle", [1, 19, 12]);
-        assert_eq!((path, version), (new, Some([1, 19, 14])));
+        assert_eq!((path, version), (new, Some(bundled)));
     }
 
     #[test]

@@ -921,7 +921,13 @@ impl App {
         } else {
             let is_sit=a.health()==Some(HealthReminder::Sit);let is_water=a.health()==Some(HealthReminder::Water);let is_focus=a.page==1;let is_power=a.title=="电量偏低";
             notice_icon(&nc,22.0,22.0,a);
-            let max=if is_water||is_sit{125.0}else{195.0};
+            // 到期提醒只保存了标题。同名待办无法区分时，通过列表逐条定位。
+            let image=if a.page==crate::app::TODO_PAGE && a.title=="待办到时间了" {
+                let mut same=self.todos.items.iter().filter(|task|task.text==a.body);
+                same.next().filter(|task|same.next().is_none() && (task.reminded || task.reminded_on.is_some()))
+                    .and_then(|task|task.source_image.as_ref())
+            }else{None};
+            let max=if is_water||is_sit||image.is_some(){125.0}else{195.0};
             nc.centered_text(43.0,14.0,&nc.fit(a.display_title(),11.0,W::Semibold,max),11.0,W::Semibold,theme::WHITE,H::Left);
             nc.centered_text(43.0,30.0,&nc.fit(&a.display_body(),10.5,W::Regular,max),10.5,W::Regular,theme::GRAY,H::Left);
             if is_sit {
@@ -931,6 +937,13 @@ impl App {
                 if notice_button(&nc,181.0,12.0,62.0,crate::tr!("知道了", "Got it"),"water-confirm-read"){self.confirm_health_reminder(HealthReminder::Water);}
                 if notice_button(&nc,250.0,12.0,68.0,crate::tr!("喝一口", "Log Drink"),"water-confirm"){self.notice=None;self.drink_water();}
             }else{
+                if let Some(path)=image {
+                    if notice_button(&nc,176.0,12.0,75.0,crate::tr!("定位原图", "Find image"),"todo-image"){
+                        _cmds.push(Cmd::Reveal(path.clone()));
+                        self.notice=None;
+                        return;
+                    }
+                }
                 let label=if is_focus{crate::tr!("开始", "Start")}else if is_power{crate::tr!("知道了", "Got it")}else{crate::tr!("查看", "View")};
                 if notice_button(&nc,257.0,12.0,60.0,label,"notice-action"){
                     self.notice=None;if is_power{return;}if is_focus{
@@ -1140,6 +1153,11 @@ mod tests {
             assert_eq!(matches.len(), 1, "页面 {tab} 必须且只能属于一个分组");
             assert_eq!(matches[0].0, *expected);
         }
+        assert_eq!(settings_tab_title(SETTINGS_TAB_TIME_ISLAND), "时光岛");
+        assert_eq!(settings_tab_module(SETTINGS_TAB_TIME_ISLAND), Some(crate::app::TIME_ISLAND_PAGE));
+        let egui::ImageSource::Bytes{bytes,..}=settings_page_icon(crate::app::TIME_ISLAND_PAGE) else {panic!()};
+        let image=egui_extras::image::load_svg_bytes(&bytes).unwrap();
+        assert!(image.pixels.iter().any(|p|p.a()>0));
     }
 
     #[test]
@@ -1196,11 +1214,17 @@ mod tests {
     }
 }
 
-pub(crate) struct TaskDraft {index:usize,original:String,text:String,due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
+pub(crate) struct TaskDraft {index:Option<usize>,source_image:Option<std::path::PathBuf>,original:String,text:String,due:String,error:String,focused:bool,reminder_only:bool,pub(crate) repeat:u8,pub(crate) picker:crate::task_picker::ReminderPicker}
 impl App {
+    #[cfg(windows)]
+    pub(crate) fn review_shelf_task(&mut self,text:String,due:Option<String>,source_image:Option<std::path::PathBuf>){
+        let picker=crate::task_picker::ReminderPicker::new(due.as_deref());
+        self.show_page(4);
+        self.task_dialog=Some(TaskDraft{index:None,source_image,original:String::new(),text,due:due.unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:0,picker});
+    }
     pub(crate) fn open_task_dialog(&mut self,index:usize){
         if let Some(task)=self.todos.items.get(index){
-            let draft=TaskDraft{index,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref())};
+            let draft=TaskDraft{index:Some(index),source_image:None,original:task.text.clone(),text:task.text.clone(),due:task.due.clone().unwrap_or_default(),error:String::new(),focused:false,reminder_only:false,repeat:task.repeat,picker:crate::task_picker::ReminderPicker::new(task.due.as_deref())};
             self.show_page(4);self.task_dialog=Some(draft);
         }
     }
@@ -1211,7 +1235,8 @@ impl App {
     pub(crate) fn draw_task_editor(&mut self,c:&Card){
         if self.task_dialog.as_ref().is_some_and(|draft|draft.picker.open){self.draw_task_reminder(c);return;}
         let reminder_only=self.task_dialog.as_ref().is_some_and(|d|d.reminder_only);
-        c.text(15.0,25.0,if reminder_only{crate::tr!("设置提醒", "Set Reminder")}else{crate::tr!("编辑待办", "Edit Task")},size::TITLE,W::Bold,theme::WHITE,H::Left);
+        let new_task=self.task_dialog.as_ref().is_some_and(|d|d.index.is_none());
+        c.text(15.0,25.0,if new_task{crate::tr!("确认新待办", "Review Task")}else if reminder_only{crate::tr!("设置提醒", "Set Reminder")}else{crate::tr!("编辑待办", "Edit Task")},size::TITLE,W::Bold,theme::WHITE,H::Left);
         c.text(43.0,48.0,if reminder_only{crate::tr!("待办", "Task")}else{crate::tr!("内容", "Task")},10.5,W::Regular,theme::GRAY,H::Left);
         c.fill(91.0,33.0,275.0,20.0,6.0,theme::CARD);
         if let Some(d)=self.task_dialog.as_ref().filter(|d|d.reminder_only){
@@ -1231,11 +1256,11 @@ impl App {
         }
         if let Some(d)=&self.task_dialog {
             let summary=if d.repeat!=0{crate::model::repeat_label(d.repeat)}else{crate::tr!("只做一次", "Once").into()};
-            let hint=if d.error.is_empty(){summary.as_str()}else{&d.error};
+            let hint=if !d.error.is_empty(){&d.error}else if d.source_image.is_some(){crate::tr!("保存后可右键待办定位原图", "Right-click task for image")}else{summary.as_str()};
             c.text(43.0,117.0,&c.fit(hint,10.5,W::Regular,if reminder_only{140.0}else{154.0}),10.5,if d.error.is_empty(){W::Regular}else{W::Semibold},if d.error.is_empty(){theme::GRAY}else{theme::RED},H::Left);
         }
         if reminder_only {
-            let has_reminder=self.task_dialog.as_ref().and_then(|d|self.todos.items.get(d.index)).is_some_and(|task|task.due.is_some());
+            let has_reminder=self.task_dialog.as_ref().is_some_and(|d|!d.due.is_empty());
             let skip=if has_reminder{crate::tr!("取消提醒", "Clear Alert")}else if repeat!=0{crate::tr!("只设重复", "Repeat Only")}else{crate::tr!("暂不提醒", "Skip")};
             if setting_button(c,188.0,104.0,88.0,skip,false,"task-reminder-skip"){
                 if let Some(d)=self.task_dialog.as_mut(){d.due.clear();}
@@ -1271,7 +1296,7 @@ impl App {
     fn draw_task_reminder(&mut self,c:&Card){
         use crate::task_picker::PickerAction;
         let Some(d)=self.task_dialog.as_mut().filter(|d|d.picker.open) else{return};
-        let has_reminder=self.todos.items.get(d.index).is_some_and(|task|task.due.is_some());
+        let has_reminder=!d.due.is_empty();
         let title=crate::tr!("待办", "Task");
         let title_end=if crate::locale::is_english(){15.0+c.text_w(title,size::TITLE,W::Bold)+5.0}else{44.0};
         c.text(15.0,25.0,title,size::TITLE,W::Bold,theme::WHITE,H::Left);
@@ -1298,12 +1323,27 @@ impl App {
         let due=if d.due.trim().is_empty(){Some(None)}else{parse_due(&d.due,&self.today).map(Some)};
         if d.text.trim().is_empty(){d.error=crate::tr!("请填写任务内容", "Enter a task.").into();}
         else if due.is_none(){d.error=crate::tr!("时间格式应为 18:30 或完整日期时间", "Use 18:30 or a full date and time.").into();}
-        else if self.todos.items.get(d.index).is_none_or(|t|t.text!=d.original){d.error=crate::tr!("任务已变化，请取消后重新打开", "This task changed. Close and reopen it.").into();}
-        else{
-            let item=&mut self.todos.items[d.index];
+        else if let Some(index)=d.index{
+            let Some(item)=self.todos.items.get_mut(index).filter(|t|t.text==d.original) else{
+                d.error=crate::tr!("任务已变化，请取消后重新打开", "This task changed. Close and reopen it.").into();
+                self.task_dialog=Some(d);
+                return;
+            };
             if item.repeat!=d.repeat{item.done_on=None;}
             item.text=d.text.trim().into();item.due=due.unwrap();item.reminded=false;item.reminded_on=None;item.repeat=d.repeat;
             self.todos.save();self.say(crate::tr!("待办已保存", "Task saved"));return;
+        }else{
+            self.todos.items.insert(0,crate::model::TodoItem{
+                due:due.unwrap(),repeat:d.repeat,source_image:d.source_image.clone(),..crate::model::TodoItem::new(d.text.trim())
+            });
+            if self.todos.try_save().is_ok(){
+                self.todo_first=0;
+                self.todo_pop.vel+=6.0;
+                self.say(crate::tr!("已添加待办", "Task added"));
+                return;
+            }
+            self.todos.items.remove(0);
+            d.error=crate::tr!("保存失败，请重试", "Could not save. Try again.").into();
         }
         self.task_dialog=Some(d);
     }
@@ -1699,6 +1739,7 @@ fn settings_page_icon(page:usize)->egui::ImageSource<'static>{
         CALENDAR_PAGE=>("calendar",include_bytes!("../assets/settings-icons/system/calendar.svg")),
         PERFORMANCE_PAGE=>("performance",include_bytes!("../assets/settings-icons/system/performance.svg")),
         BLUETOOTH_PAGE=>("wireless",include_bytes!("../assets/device-icons/bluetooth-linear.svg")),
+        TIME_ISLAND_PAGE=>("time-island",include_bytes!("../assets/settings-icons/system/time-island.svg")),
         _=>("weather",include_bytes!("../assets/settings-icons/system/weather.svg")),
     };
     egui::ImageSource::Bytes{uri:format!("bytes://settings-header-{name}.svg").into(),bytes:bytes.into()}
@@ -1712,7 +1753,7 @@ fn paint_wireless_settings_icon(ui:&egui::Ui,rect:egui::Rect,icon:egui::ImageSou
 /// 设置分页对应的功能模块（页面序号）；通用、外观、位置、消息提醒、关于、页面管理不属于任何模块。
 pub(crate) fn settings_tab_module(tab:usize)->Option<usize>{
     use crate::app::*;
-    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),SETTINGS_TAB_TIME=>Some(WORLD_CLOCK_PAGE),_=>None}
+    match tab {1=>Some(MUSIC_PAGE),2=>Some(FOCUS_PAGE),3=>Some(WATER_PAGE),4=>Some(TODO_PAGE),5=>Some(SHELF_PAGE),7=>Some(MAIL_PAGE),8=>Some(CALENDAR_PAGE),11=>Some(QUOTA_PAGE),12=>Some(WEATHER_PAGE),15=>Some(PERFORMANCE_PAGE),SETTINGS_TAB_WIRELESS=>Some(BLUETOOTH_PAGE),SETTINGS_TAB_TIME_ISLAND=>Some(TIME_ISLAND_PAGE),SETTINGS_TAB_TIME=>Some(WORLD_CLOCK_PAGE),_=>None}
 }
 
 pub(crate) fn settings_label(ui:&mut egui::Ui,text:&str){
@@ -2034,12 +2075,13 @@ pub(crate) const SETTINGS_TAB_WIRELESS: usize = 16;
 pub(crate) const SETTINGS_TAB_PLUGINS: usize = 17;
 #[cfg(feature="sdk-js")]
 pub(crate) const SETTINGS_TAB_PLUGIN_DETAIL: usize = 18;
+pub(crate) const SETTINGS_TAB_TIME_ISLAND: usize = 19;
 /// 侧栏：一项就是一页，不再有页内子标签。专注与健康（2、3）、待办与置物（4、5）各合成一页；
 /// 插件和关于固定在左下角，上方一条细线和功能页分开。
 /// 第四列是这一项之前的分组标题。
 /// 本定制的「时间」页（显示时区、互联网对时、世界时钟城市），排在官方插件页之后。
-pub(crate) const SETTINGS_TAB_TIME: usize = 19;
-fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature="sdk-js") as usize] {
+pub(crate) const SETTINGS_TAB_TIME: usize = 20;
+fn settings_groups()->[(&'static str,usize,usize,&'static str);17 + cfg!(feature="sdk-js") as usize] {
     [
         (crate::tr!("通用", "General"),0,0,crate::tr!("岛仔", "Daozai")),
         (crate::tr!("外观", "Appearance"),SETTINGS_TAB_APPEARANCE,SETTINGS_TAB_APPEARANCE,""),
@@ -2053,6 +2095,7 @@ fn settings_groups()->[(&'static str,usize,usize,&'static str);16 + cfg!(feature
         (crate::tr!("日程", "Calendar"),8,8,""),
         (crate::tr!("AI 额度", "AI Usage"),11,11,""),
         (crate::tr!("天气", "Weather"),12,12,""),
+        (crate::tr!("时光岛", "Time Isle"),SETTINGS_TAB_TIME_ISLAND,SETTINGS_TAB_TIME_ISLAND,""),
         (crate::tr!("系统性能", "Performance"),15,15,""),
         (crate::tr!("无线设备", "Wireless Devices"),SETTINGS_TAB_WIRELESS,SETTINGS_TAB_WIRELESS,""),
         (crate::tr!("时间", "Time"),SETTINGS_TAB_TIME,SETTINGS_TAB_TIME,""),
@@ -2374,6 +2417,7 @@ impl App {
             6=>egui::include_image!("../assets/settings-icons/system/notifications.svg"),
             15=>egui::include_image!("../assets/settings-icons/system/performance.svg"),
             12=>egui::include_image!("../assets/settings-icons/system/weather.svg"),
+            SETTINGS_TAB_TIME_ISLAND=>egui::include_image!("../assets/settings-icons/system/time-island.svg"),
             7=>egui::include_image!("../assets/settings-icons/system/mail.svg"),
             8=>egui::include_image!("../assets/settings-icons/system/calendar.svg"),
             SETTINGS_TAB_TIME=>egui::include_image!("../assets/settings-icons/system/general.svg"),
@@ -2434,18 +2478,15 @@ impl App {
                     ui.add(egui::Image::new(icon).fit_to_exact_size(egui::vec2(36.0,36.0)));
                 }
                 ui.add_space(4.0);
-                ui.vertical(|ui|{
-                    if crate::locale::is_english() {
-                        ui.set_max_width((ui.available_width()-108.0).max(112.0));
-                    }
-                    ui.spacing_mut().item_spacing.y=2.0;
-                    ui.label(egui::RichText::new(self.navigation_page_name(page)).size(15.0).strong().color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
-                    ui.label(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90))));
-                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
                     // 每个功能卡片同一个位置：开着时「打开」跳到岛上对应页面，关着时「开启」。
                     if on {open=ui.button(crate::tr!("打开", "Open")).on_hover_text(crate::tr!("在岛上打开「{}」", "Open {} on the island"; self.navigation_page_name(page))).clicked();extra(self,ui);} else {enable=ui.button(crate::tr!("开启", "Enable")).clicked();}
                     settings_state_chip(ui,on);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min),|ui|{
+                        ui.spacing_mut().item_spacing.y=2.0;
+                        ui.label(egui::RichText::new(self.navigation_page_name(page)).size(15.0).strong().color(settings_color(ctx,Color32::WHITE,Color32::from_rgb(30,34,41))));
+                        ui.add(egui::Label::new(egui::RichText::new(description).size(11.5).color(settings_color(ctx,Color32::from_gray(175),Color32::from_gray(90)))).wrap());
+                    });
                 });
             });
             if !on {
@@ -2771,6 +2812,47 @@ impl App {
                         ui.add_space(4.0);
                         ui.add_enabled_ui(on,|ui|self.weather_settings(ui));
                     }
+                    SETTINGS_TAB_TIME_ISLAND=>{
+                        use crate::app::{TIME_ISLAND_PAGE, WEATHER_PAGE, CALENDAR_PAGE, TODO_PAGE, PAGE_SETTINGS_TABS};
+                        let on=self.settings_feature_header(ui,TIME_ISLAND_PAGE,crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),|_,_|{});
+                        settings_label(ui,crate::tr!("关联功能", "Connected features"));
+                        ui.add_enabled_ui(on,|ui|settings_card(ui,|ui|{
+                            for (page,description) in [
+                                (WEATHER_PAGE,crate::tr!("显示逐小时预报，关闭后仍有昼夜风景", "Show hourly forecasts. Day and night scenery stays visible when off.")),
+                                (CALENDAR_PAGE,crate::tr!("查看未来 24 小时的日程，含全天安排", "See events in the next 24 hours, including all-day events")),
+                                (TODO_PAGE,crate::tr!("查看未完成的待办，含未设提醒的事项", "See unfinished tasks, including those without reminders")),
+                            ] {
+                                if page!=WEATHER_PAGE {settings_separator(ui);}
+                                ui.horizontal(|ui|{
+                                    let text_width=ui.available_width()-140.0;
+                                    setting_row_text(ui,self.navigation_page_name(page),description,text_width);
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center),|ui|{
+                                        if ui.button(crate::tr!("设置 ›", "Settings ›")).clicked(){self.settings_tab=PAGE_SETTINGS_TABS[page];}
+                                        settings_state_chip(ui,self.module_on(page));
+                                    });
+                                });
+                            }
+                            settings_hint(ui,crate::tr!("有多项安排时，点击岛上的日程或待办可展开列表。", "When several plans are available, click the event or task to see the list."));
+                            settings_separator(ui);
+                            let mut shortcut=self.settings.time_island_shortcut;
+                            let hidden=crate::tr!("隐藏", "Hide");
+                            let selected=match shortcut {
+                                Some(page) if !self.module_on(page)=>crate::tr!("{}（已关闭）", "{} (Off)";self.navigation_page_name(page)),
+                                Some(page)=>self.navigation_page_name(page).to_owned(),
+                                None=>hidden.to_owned(),
+                            };
+                            settings_control_row(ui,crate::tr!("快捷入口", "Shortcut"),SETTINGS_LABEL_W,|ui|{
+                                egui::ComboBox::from_id_salt("time-island-shortcut").width(170.0).selected_text(selected).show_ui(ui,|ui|{
+                                    ui.selectable_value(&mut shortcut,None,hidden);
+                                    for page in self.shortcut_pages() {
+                                        ui.selectable_value(&mut shortcut,Some(page),self.navigation_page_name(page));
+                                    }
+                                }).response
+                            });
+                            self.settings.time_island_shortcut=shortcut;
+                            settings_hint(ui,crate::tr!("选择时光岛底部的快捷入口。所选页面关闭后，入口自动隐藏。", "Choose a shortcut for the bottom of Time Isle. It hides when the selected page is off."));
+                        }));
+                    }
                     11=>{
                         let on=self.settings_feature_header(ui,crate::app::QUOTA_PAGE,crate::tr!("每 3 分钟自动更新剩余额度", "Refresh remaining usage every 3 minutes"),|_,_|{});
                         ui.add_space(4.0);
@@ -2820,7 +2902,7 @@ impl App {
                             if self.plugins.page_shortcut_settings(ui,&mut self.settings.show_page_shortcuts,&mut self.settings.hide_page_arrows) {
                                 ui.separator();
                             }
-                            let descriptions=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("主时钟时差与多城市时间", "Main clock offset and world clock cities")];
+                            let descriptions:[&str;crate::app::PAGE_NAMES.len()]=[crate::tr!("播放控制与同步歌词", "Playback controls and synced lyrics"),crate::tr!("番茄钟与休息计时", "Pomodoro and break timers"),crate::tr!("喝水与久坐提醒", "Hydration and stand-up alerts"),crate::tr!("临时收纳文件位置", "Temporarily hold files"),crate::tr!("任务清单与到期提醒", "Task lists and due alerts"),crate::tr!("邮件摘要与验证码", "Mail summaries and verification codes"),crate::tr!("Agent 剩余额度和账号切换", "Remaining AI usage and account switching"),crate::tr!("月历、邮件邀请与工作日程", "Calendar, email invitations, and work events"),crate::tr!("当地天气与七日预报", "Local weather and a seven-day forecast"),crate::tr!("处理器、显卡、内存、网络与磁盘", "CPU, GPU, memory, network, and disk"),crate::tr!("蓝牙设备连接状态与多来源电量", "Bluetooth connection status and battery levels"),crate::tr!("拖动时间轴，查看天气与安排", "Drag through forecasts and plans"),crate::tr!("主时钟时差与多城市时间", "Main clock offset and world clock cities")];
                             settings_hint(ui,crate::tr!("拖动左侧手柄调整岛上顺序。关闭后暂停后台运行，保留已有数据。选择「关闭并隐藏」可从设置左栏收起入口，合并入口需隐藏组内所有功能。", "Drag the handles to reorder pages. Turning a feature off pauses it and keeps its data. To hide a group from the sidebar, hide all its features."));
                             use crate::model::OrderedPage;
                             #[derive(Clone)]
@@ -3182,6 +3264,7 @@ impl App {
                             let mut pet=self.settings.pet;
                             setting_row(ui,crate::tr!("岛仔吉祥物", "Daozai Mascot"),crate::tr!("收起时常驻，播放音乐时一起唱歌", "Show the mascot when collapsed and animate it during music playback"),&mut pet);
                             if pet!=self.settings.pet {self.set_pet(pet);}
+                            if crate::app::test_scenes_enabled() {crate::pet::preview::settings(ui);}
                             #[cfg(feature="sdk-js")]
                             {
                                 use crate::sdk_spike::local::appearance_assets::Kind;
@@ -3369,6 +3452,8 @@ impl App {
                                 settings_hint(ui,&crate::tr!("本机保存最近 {} 条；密码管理器标记为敏感的内容不会记录。", "Keep the last {} entries on this PC. Items marked as sensitive by password managers are skipped.";crate::clipboard::MAX_RECENT));
                                 if ui.button(crate::tr!("打开剪贴板", "Open Clipboard")).clicked(){self.settings_open=false;self.shelf_tab=1;self.show_page(3);}
                             });
+                            #[cfg(windows)]
+                            settings_card(ui,|ui| self.shelf_api_settings(ui));
                         });
                     }
                     6=>{

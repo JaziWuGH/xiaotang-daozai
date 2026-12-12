@@ -460,6 +460,7 @@ fn main() {
             screen_locked:false,
             recording:true,
             fullscreen_hidden:false,
+            island_hotkey_pressed: false,
             browser_at_top:None,
             media: media.np.clone(),
             volume: Some((62, false)),
