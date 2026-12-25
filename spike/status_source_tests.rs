@@ -423,6 +423,26 @@ fn structured_status_layout_rejects_out_of_contract_manifests() -> Result<()> {
 }
 
 #[test]
+fn plugin_test_reports_invalid_status_field_and_limit_without_private_values() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let path = fixture.plugin(PRINTER, "status", &["status.page", "timer"],
+        json!({"source.read":"file"}), SOURCE_STATUS)?;
+    let input = fixture.0.join("mock.json");
+    for (key, value, field, count, limit) in [
+        ("summary", json!("私".repeat(121)), "status.summary", "121", "120"),
+        ("metrics", json!([{"label":"标签","value":"私".repeat(33)}]), "status.metrics[0].value", "33", "32"),
+        ("tags", json!(["a","b","c","d","私"]), "status.tags", "5", "4"),
+    ] {
+        let output = json!({"status":{"state":"idle","label":"测试", (key):value}});
+        fs::write(&input, json!({"sources":{"default":{"status":"ready","text":output.to_string()}}}).to_string())?;
+        let error = market::test_project(&path, Some(&input)).unwrap_err().to_string();
+        assert!(error.contains(field) && error.contains(count) && error.contains(limit), "{error}");
+        assert!(!error.contains('私'), "{error}");
+    }
+    Ok(())
+}
+
+#[test]
 fn structured_status_file_disconnect_and_revoke_are_isolated() -> Result<()> {
     let fixture = Fixture::new()?;
     let mut host = fixture.host();

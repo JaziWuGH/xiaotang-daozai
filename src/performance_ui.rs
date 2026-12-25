@@ -4,6 +4,7 @@
 //! 底部程序区左右两栏并排「CPU 最高」和「内存最多」，只看不点。
 //! 详情页是五个孪生版式：顶部带迷你曲线的页签条，左侧大环与三行读数，右上主视图，右下三行列表。
 //! 质感取自玻璃格：染色的暗底、霓虹描边、底边发亮，格子里的细颗粒随负载闪烁。
+use crate::settings_search_focus::{self, Target};
 use crate::{
     app::{App, PERFORMANCE_PAGE},
     paint::{alpha, mix, Card, H},
@@ -32,6 +33,7 @@ const HOT: Color32 = Color32::from_rgb(255, 128, 102);
 const KERNEL: Color32 = Color32::from_rgb(246, 138, 108);
 const COLORS: [Color32; 3] = [CPU_COLOR, GPU, RAM];
 const LETTERS: [&str; 3] = ["C", "G", "M"];
+const RING_METRICS: [Metric; 3] = [Metric::Cpu, Metric::Gpu, Metric::Ram];
 
 /// 展开页高度：总览要像一块小屏，比其它页高。
 pub(crate) const PAGE_H: f32 = 360.0;
@@ -754,6 +756,10 @@ impl App {
     pub(crate) fn paint_performance_bar(&self, c: &Card, x: f32) {
         self.paint_performance_style(c, x, self.settings.performance_bar, &self.settings.performance_metric_order);
     }
+    fn custom_ring(&self, m: Metric) -> Option<usize> {
+        if self.settings.performance_rings & m.bit() == 0 { return None; }
+        RING_METRICS.iter().position(|&metric| metric == m)
+    }
     fn paint_performance_style(&self, c: &Card, x: f32, style: BarStyle, order: &[Metric]) {
         let r = &self.performance.latest;
         match style {
@@ -765,6 +771,13 @@ impl App {
                     let CustomColumn(first, second) = column;
                     if let Some(second) = second {
                         for (m, y) in [(first, 9.5), (second, 21.)] {
+                            if let Some(i) = self.custom_ring(m) {
+                                let value = metric(r, i);
+                                gauge(c, left + 6., y, 4., 1.5, value, COLORS[i], false);
+                                c.centered_text(left + 13., y, LETTERS[i], 8., W::Bold, COLORS[i], H::Left);
+                                c.centered_text(left + width - 4., y, &percent(value), 9., W::Bold, INK, H::Right);
+                                continue;
+                            }
                             let label = m.rate_label().unwrap_or_else(|| resident_metric_label(m, r));
                             let value = resident_value(m, r);
                             let value_width = width - 9. - c.text_w(label, 8., W::Semibold);
@@ -772,6 +785,11 @@ impl App {
                             c.centered_text(left + 2., y, label, 8., W::Semibold, metric_color(m), H::Left);
                             c.centered_text(left + width - 4., y, &value, size, W::Bold, INK, H::Right);
                         }
+                    } else if let Some(i) = self.custom_ring(first) {
+                        let value = metric(r, i);
+                        gauge(c, left + 10., 15., 7., 2.2, value, COLORS[i], false);
+                        c.centered_text(left + 10., 15., LETTERS[i], 7.5, W::Bold, COLORS[i], H::Center);
+                        c.centered_text(left + 21., 15., &percent(value), 11., W::Bold, INK, H::Left);
                     } else {
                         let cx = left + width / 2.;
                         let value = resident_value(first, r);
@@ -869,6 +887,11 @@ impl App {
                 for CustomColumn(first, second) in BarStyle::custom_side_rows(mask, &self.settings.performance_metric_order) {
                     if let Some(second) = second {
                         pair(c, top + 6., [first, second]);
+                    } else if let Some(i) = self.custom_ring(first) {
+                        let value = metric(&r, i);
+                        gauge(c, x, top + 6.5, 5.5, 1.6, value, COLORS[i], false);
+                        c.centered_text(x, top + 6.5, LETTERS[i], 7., W::Bold, COLORS[i], H::Center);
+                        c.centered_text(x, top + 18., &percent(value), 9., W::Bold, INK, H::Center);
                     } else {
                         let value = resident_value(first, &r).replace(' ', "");
                         let size = 10. * (30. / c.text_w(&value, 10., W::Bold)).min(1.);
@@ -1612,6 +1635,17 @@ impl App {
                 paint_metric_chip(painter, ui.visuals().dark_mode, rect, metric, on, enabled && response.hovered());
             }
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label(crate::tr!("圆环显示", "Show rings"));
+            for m in RING_METRICS {
+                let mut on = self.settings.performance_rings & m.bit() != 0;
+                let label = crate::tr!("{} 占用", "{} usage"; m.label());
+                if ui.add_enabled(self.settings.performance_metrics & m.bit() != 0, egui::Checkbox::new(&mut on, label)).changed() {
+                    self.settings.performance_rings ^= m.bit();
+                    ctx.request_repaint_of(egui::ViewportId::ROOT);
+                }
+            }
+        });
         let hint = if self.settings.performance_visible_metrics() == 0 {
             crate::tr!("勾选指标后显示在岛上。", "Select the metrics to show on the island.")
         } else {
@@ -1646,7 +1680,7 @@ impl App {
             } else {
                 crate::tr!("CPU 温度需要 Core Temp 在后台运行并能显示温度。若这里显示「—」，请先在 Core Temp 里确认能读到温度，单独以管理员身份运行岛仔不会提供读数。显卡温度取决于驱动支持。", "CPU temperature requires Core Temp to be running and showing a reading. If you see a dash, first check the reading in Core Temp. Running Daozai as administrator alone does not provide a reading. GPU temperature depends on driver support.")
             };
-            setting_row(ui, crate::tr!("温度监测", "Temperature monitoring"), hint, &mut self.settings.performance_temperature);
+            settings_search_focus::row(ui, Target::Temperature, |ui| setting_row(ui, crate::tr!("温度监测", "Temperature monitoring"), hint, &mut self.settings.performance_temperature));
             #[cfg(windows)]
             if native_available {
                 let sampling = self.performance.latest.native_sensor_active || self.performance.latest.cpu_package_temp;
@@ -1678,7 +1712,7 @@ impl App {
         });
         settings_label(ui, crate::tr!("常驻显示", "Persistent display"));
         settings_card(ui, |ui| {
-            setting_row(ui, crate::tr!("显示在岛上", "Show on the island"), crate::tr!("点击指标可展开系统性能", "Click a metric to open Performance"), &mut self.settings.show_performance);
+            settings_search_focus::row(ui, Target::PerformanceResident, |ui| setting_row(ui, crate::tr!("显示在岛上", "Show on the island"), crate::tr!("点击指标可展开系统性能", "Click a metric to open Performance"), &mut self.settings.show_performance));
             ui.separator();
             ui.add_enabled_ui(self.settings.show_performance, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
@@ -1732,9 +1766,11 @@ impl App {
         settings_label(ui, crate::tr!("展开页", "Expanded page"));
         settings_card(ui, |ui| {
             let item_width = if crate::locale::is_english() { 56. } else { 44. };
-            settings_segmented(ui, &mut self.settings.performance_view, &View::ALL.map(|v| (v, v.label())), item_width);
-            crate::extras::settings_hint(ui, crate::tr!("展开时先显示的页面。总览里点卡片进入详情，标题旁的返回键回到总览；移开鼠标收起后再展开，仍停在刚才的页面，点常驻指标或切到其它页面后从这里开始。硬件未提供的读数显示为 —。", "Choose the page to open first. Click a card for details and the back button to return to Overview. Reopening after moving the pointer away keeps the last view. Missing hardware readings appear as —."));
-            crate::extras::settings_hint(ui, crate::tr!("程序排行和分区容量只在展开页打开时统计，收起后停止。", "App rankings and volume capacities update while the expanded page is open."));
+            settings_search_focus::row(ui, Target::PerformanceView, |ui| {
+                settings_segmented(ui, &mut self.settings.performance_view, &View::ALL.map(|v| (v, v.label())), item_width);
+                crate::extras::settings_hint(ui, crate::tr!("展开时先显示的页面。总览里点卡片进入详情，标题旁的返回键回到总览；移开鼠标收起后再展开，仍停在刚才的页面，点常驻指标或切到其它页面后从这里开始。硬件未提供的读数显示为 —。", "Choose the page to open first. Click a card for details and the back button to return to Overview. Reopening after moving the pointer away keeps the last view. Missing hardware readings appear as —."));
+                crate::extras::settings_hint(ui, crate::tr!("程序排行和分区容量只在展开页打开时统计，收起后停止。", "App rankings and volume capacities update while the expanded page is open."));
+            });
         });
     }
 }

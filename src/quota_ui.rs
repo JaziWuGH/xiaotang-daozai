@@ -32,7 +32,13 @@ pub(crate) struct State {
     pub doubao_connecting:Option<quota::doubao::Connect>,pub doubao_cookie:String,
 }
 impl State {
-    fn balance_text(&self,id:&str)->Option<String>{let s=self.rows.get(id)?.as_ref().ok()?;s.wallet.as_ref().map(|w|w.primary().compact()).or_else(||s.credits.as_ref().map(|c|c.compact())).or_else(||s.relay.as_ref().map(|q|q.compact()))}
+    fn balance_text(&self,id:&str)->Option<String>{
+        let s=self.rows.get(id)?.as_ref().ok()?;
+        let decimals=self.config.balance_decimals;
+        s.wallet.as_ref().map(|w|w.primary().compact(decimals))
+            .or_else(||s.credits.as_ref().map(|c|c.compact(decimals)))
+            .or_else(||s.relay.as_ref().map(|q|q.pinned(decimals.unwrap_or(4))))
+    }
     fn balance_loading(&self,id:&str)->bool{self.balance_text(id).is_none()&&(self.busy.contains(id)||!self.rows.contains_key(id))}
     /// 环类账号跟随在图标右侧的数字：有具体点数时取主周期剩余点数（如 Kiro 的 904）。
     fn ring_tail_text(&self,id:&str)->Option<String>{self.rows.get(id)?.as_ref().ok()?.rings().first()?.amount.as_ref().map(Amount::short)}
@@ -230,7 +236,7 @@ fn relay_icon_picker(ui:&mut egui::Ui,provider:Provider,icon:&mut RelayIcon){
 }
 fn deepseek_badge_svg(skin:crate::model::Skin)->String{
     use crate::model::Skin;
-    let (fill,rim)=match skin{Skin::Classic|Skin::StarRain|Skin::GlassLens|Skin::DeepSea=>("#e9edff","#cfd7ff"),Skin::Cream=>("#e9edff","#dce2fc"),Skin::GlassLight=>("#f5f7ff","#dfe5fa"),Skin::GlassDark|Skin::Fluid=>("#dce4fa","#b8c9ec")};
+    let (fill,rim)=match skin{Skin::Classic|Skin::StarRain|Skin::GlassLens|Skin::DeepSea|Skin::Snow|Skin::Rain=>("#e9edff","#cfd7ff"),Skin::Cream=>("#e9edff","#dce2fc"),Skin::GlassLight=>("#f5f7ff","#dfe5fa"),Skin::GlassDark|Skin::Fluid=>("#dce4fa","#b8c9ec")};
     let whale=include_str!("../assets/ai-icons/deepseek.svg").replace("currentColor","#4d6bfe").replace("width=\"1em\"","x=\"12.5\" width=\"75\"").replace("height=\"1em\"","y=\"12.5\" height=\"75\"");
     format!("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\"><circle cx=\"50\" cy=\"50\" r=\"48\" fill=\"{fill}\" stroke=\"{rim}\" stroke-width=\"3\"/>{whale}</svg>")
 }
@@ -573,7 +579,9 @@ impl App {
         for (position,i)in indices.iter().enumerate(){
             let alpha=layout.pet_clearance(crate::bar_layout::quota_slot(position));
             let faded=c.faded(alpha);let faded=if alpha<0.8{faded.ghost()}else{faded};let c=&faded;
-            let a=&self.quota.config.accounts[*i];let x=cx+layout.x[crate::bar_layout::quota_slot(position)].unwrap();
+            // 任务栏空位不够时，靠后的额度会收起。
+            let Some(x)=layout.x[crate::bar_layout::quota_slot(position)] else{continue;};
+            let a=&self.quota.config.accounts[*i];let x=cx+x;
             let snapshot=self.quota.rows.get(&a.id).and_then(|r|r.as_ref().ok());
             if a.provider.balance(){
                 let wide=true;let extra=if wide{layout.widths[crate::bar_layout::quota_slot(position)]-27.0}else{0.0};let icon_x=x-extra/2.0;
@@ -900,6 +908,15 @@ impl App {
                 self.pending.push(Cmd::QuotaRefresh);
             }
         });ui.add_space(8.0);
+        if self.quota.config.accounts.iter().any(|a|a.provider.balance()){
+            ui.horizontal_wrapped(|ui|{
+                ui.label(crate::tr!("常驻余额小数位", "Balance decimals"));
+                crate::extras::settings_segmented(ui,&mut self.quota.config.balance_decimals,&[
+                    (None,crate::tr!("自动","Auto")),(Some(0),"0"),(Some(1),"1"),(Some(2),"2"),(Some(3),"3"),(Some(4),"4")
+                ],40.0);
+            });
+            ui.add_space(8.0);
+        }
         let accounts=self.quota.config.accounts.clone();let mut remove=None;let mut connect=None;let mut reorder=None;
         for mut a in accounts{
             let fill=crate::settings_theme::color(ui.ctx(),Color32::from_rgb(35,35,38),Color32::WHITE);
@@ -1530,8 +1547,10 @@ impl App {
                 let wallet=snapshot.as_ref().and_then(|s|s.wallet.as_ref());
                 let color=if stale{theme::GRAY}else if wallet.is_some_and(|w|!w.available||w.primary().total<=0.0){Color32::from_rgb(255,166,77)}else{theme::WHITE};
                 // 竖向胶囊只有 34 点宽：用更短的写法（最多约 4 位有效字符），放不下再缩小字号。
-                let short=snapshot.as_ref().and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
-                    .or_else(||s.credits.as_ref().map(|c|side_amount(c.remaining,""))).or_else(||s.relay.as_ref().map(|q|q.compact().split(" · ").next().unwrap_or(crate::tr!("未知", "Unknown")).to_owned()))).unwrap_or_else(||text.clone());
+                let short=if self.quota.config.balance_decimals.is_some() && c.text_w(&text,7.5,W::Bold)<=34.0 {
+                    text.clone()
+                }else{snapshot.as_ref().and_then(|s|s.wallet.as_ref().map(|w|side_amount(w.primary().total,w.primary().symbol()))
+                    .or_else(||s.credits.as_ref().map(|c|side_amount(c.remaining,""))).or_else(||s.relay.as_ref().map(|_|text.split(" · ").next().unwrap_or(crate::tr!("未知", "Unknown")).to_owned()))).unwrap_or_else(||text.clone())};
                 let size=[9.5,8.5,7.5].into_iter().find(|&size|c.text_w(&short,size,W::Bold)<=34.0).unwrap_or(7.5);
                 let shown=c.fit(&short,size,W::Bold,34.0);
                 c.text(cx,mid+15.0,&shown,size,W::Bold,color,H::Center);

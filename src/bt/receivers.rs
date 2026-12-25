@@ -28,6 +28,8 @@ const GANSS_GS3104T_PRO_RECEIVER: &str = "GANSS GS3104T Pro 2.4G 接收器";
 const GANSS_ES101T_RECEIVER: &str = "GANSS ES101T 2.4G 接收器";
 const SONIX_024F_RECEIVER: &str = "Sonix 2.4G 键盘接收器";
 const NUT108_RECEIVER: &str = "维咖 NUT108 2.4G 接收器";
+pub(super) const V98_PRO_RECEIVER: &str = "VGN V98 Pro 2.4G 接收器";
+pub(super) const V98_PRO_PRODUCT: &str = "VGN V98 PRO 2.4G Dongle";
 
 fn shared_receiver_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -126,6 +128,7 @@ fn receiver_snapshot_with_metadata(
                         .to_ascii_lowercase()
                 };
                 match hardware {
+                    "VID_320F&PID_5088" if read_product().eq_ignore_ascii_case(V98_PRO_PRODUCT) => V98_PRO_RECEIVER,
                     "VID_0C45&PID_FEF9" if read_product() == "x87 v2" => {
                         "前行者 X87 V2 2.4G 接收器"
                     }
@@ -156,7 +159,14 @@ fn receiver_snapshot_with_metadata(
                             _ => "迈从 2.4G 键盘接收器",
                         }
                     }
+                    "VID_3554&PID_FA09" if read_product() == "hi86 keyboard" => {
+                        "LEOBOG Hi86 键盘接收器"
+                    }
+                    "VID_3837&PID_3033" if read_product().trim_end_matches(" 2.4g") == "mchose k99 v3" => {
+                        "迈从 K99 V3 2.4G 接收器"
+                    }
                     "VID_3837&PID_1018" => match read_product().as_str() {
+                        "mchose a7 v3" => "迈从 A7 V3 2.4G 接收器",
                         "mchose a7 v3 ultra+" => "迈从 A7 V3 Ultra+ 2.4G 接收器",
                         "mchose a7 v3 pro" => "迈从 A7 V3 Pro 2.4G 接收器",
                         "mchose k5 ultra" => "迈从 K5 Ultra 2.4G 接收器",
@@ -175,7 +185,8 @@ fn receiver_snapshot_with_metadata(
                     _ => listed,
                 }
             };
-            let receiver_icon_kind = named_device_kind(name)
+            let receiver_icon_kind = (name == V98_PRO_RECEIVER).then_some(DeviceKind::Keyboard)
+                .or_else(|| named_device_kind(name))
                 .or_else(|| product_name(&instance).as_deref().and_then(named_device_kind))
                 .or_else(|| {
                     if shared_receiver_name(name) { None } else { hid_kind(&instance) }
@@ -232,7 +243,7 @@ fn locate_usb_node(instance: &str) -> Option<u32> {
     (result == CR_SUCCESS).then_some(node)
 }
 
-fn usb_product_name(instance: &str) -> Option<String> {
+pub(super) fn usb_product_name(instance: &str) -> Option<String> {
     let node = locate_usb_node(instance)?;
     let mut text = [0u16; 128];
     let mut size = std::mem::size_of_val(&text) as u32;
@@ -387,6 +398,7 @@ pub(super) fn run(
 struct Enhancement {
     executable: Option<PathBuf>,
     worker: Option<halo_worker::Worker>,
+    pending_match: Option<Instant>,
     retiring: Option<(std::thread::JoinHandle<()>, Vec<halo_worker::Receiver>)>,
     targets: Vec<halo_worker::Receiver>,
     generation: u64,
@@ -448,9 +460,11 @@ impl Enhancement {
                 worker.set_targets(self.generation, self.targets.clone());
             }
         }
-        self.worker
-            .as_ref()?
-            .snapshot(now)
+        let worker = self.worker.as_ref()?;
+        if let Some(start) = self.pending_match.take().filter(|start| now.saturating_duration_since(*start) < super::MATCH_WINDOW) {
+            worker.refresh(start);
+        }
+        worker.snapshot(now)
             .filter(|snapshot| snapshot.generation == self.generation)
     }
 }
@@ -502,10 +516,7 @@ fn merge_enhanced(
         let Some(instance) = observed.usb_instance.as_deref() else {
             continue;
         };
-        if observed.online == Some(false)
-            || !observed.sampled_at.is_some_and(|at| {
-                at >= started && now.saturating_duration_since(at) <= super::FRESH_FOR
-            })
+        if !observed.is_recent_sample(now) || observed.sampled_at.is_none_or(|at| at < started)
         {
             continue;
         }
@@ -547,6 +558,7 @@ fn merge_enhanced(
                         sampled,
                         observed.charging,
                     );
+                    reading.fresh_for = observed.fresh_for();
                     reading.approximate = observed.approximate;
                     reading
                 });
@@ -557,6 +569,67 @@ fn merge_enhanced(
         }
     }
     Some(merged)
+}
+
+#[derive(Debug)]
+pub(crate) struct Candidate {
+    pub id: String,
+    pub usb: String,
+    pub name: String,
+    pub known: bool,
+    pub route: String,
+    pub hid: Vec<String>,
+}
+
+// 仅在适配页按 USB 实际产品名和接口组合识别，不将同编号设备加入无线轮询。
+fn ocean_sound(vid: u16, pid: u16, product: &str, usages: &[(Option<u8>, u16, u16)]) -> bool {
+    (vid, pid) == (0x8888, 0x1717) && product.trim().eq_ignore_ascii_case("OceanSound MTM SUB")
+        && usages.contains(&(Some(2), 0x000c, 1)) && usages.contains(&(Some(3), 0xff00, 0x55aa))
+}
+
+fn match_candidates(
+    instances: &[String],
+    devices: &[Device],
+    battery: &usb_battery::Poller,
+    enhancement: &Enhancement,
+) -> Vec<Candidate> {
+    let mut rows = Vec::new();
+    for instance in instances {
+        let id = format!("usb:{}", instance.to_ascii_uppercase());
+        let Some(receiver) = worker_receiver(&id) else { continue };
+        if !halo_worker::valid_receiver(&receiver) {
+            continue;
+        }
+        let known = devices.iter().find(|device| device.id == id);
+        let usages = usb_hid::interface_usages(instance);
+        if known.is_none() && !usages.iter().any(|&(_, page, usage)| {
+            page == 1 && matches!(usage, 2 | 4..=7) || page >= 0xff00
+        }) {
+            continue;
+        }
+        let hid = usages.iter().take(16).map(|(interface, page, usage)| {
+            let mi = interface.map_or_else(|| "--".to_owned(), |mi| format!("{mi:02X}"));
+            format!("{mi}-{page:04X}-{usage:04X}")
+        }).collect();
+        let route = if let Some(protocol) = battery.protocol(&id) {
+            format!("{protocol:?}")
+        } else if enhancement.targets.contains(&receiver) {
+            "Halo".into()
+        } else {
+            "None".into()
+        };
+        let name = known.map(|device| device.name.clone())
+            .or_else(|| usb_product_name(instance))
+            .unwrap_or_else(|| "USB HID".into());
+        let recognized = known.is_some() || ocean_sound(receiver.vid, receiver.pid, &name, &usages);
+        rows.push(Candidate {
+            id, name, known: recognized, route, hid,
+            usb: format!("{:04X}:{:04X}", receiver.vid, receiver.pid),
+        });
+    }
+    rows.sort_by(|a,b| (!a.known, &a.id).cmp(&(!b.known, &b.id)));
+    rows.dedup_by(|a,b| a.id == b.id);
+    rows
 }
 
 fn run_scans(
@@ -587,11 +660,13 @@ fn run_scans(
             (Some(selected), Some(active)) => !Arc::ptr_eq(selected, active),
             _ => selected.is_some() != active.is_some(),
         };
-        if now >= next_scan || changed || enhancement.executable != enhanced_executable {
+        let request = store.take_match_request();
+        if request.is_some() || now >= next_scan || changed || enhancement.executable != enhanced_executable {
             active = selected;
             let found = scan();
             let scanned = found.is_some();
             if let Some(found) = found {
+                store.set_usb_instances(found.clone(),now);
                 instances = Some(found);
             }
             // 启停和更新按最新识别表重算，刚好枚举失败时也能移除已停用的扩展项。
@@ -647,6 +722,13 @@ fn run_scans(
                     reassigned,
                     now,
                 );
+                if let (Some(reply), true, Some(ids)) = (request, scanned, &instances) {
+                    battery.refresh(now);
+                    if !enhancement.targets.is_empty() {
+                        enhancement.pending_match = Some(now);
+                    }
+                    let _ = reply.send(match_candidates(ids, devices, &battery, &enhancement));
+                }
             }
             next_scan = now + scan_interval;
         }
@@ -671,6 +753,7 @@ fn run_scans(
             next_scan = Instant::now();
         }
     }
+    store.clear_usb_instances();
 }
 
 #[cfg(test)]
@@ -798,6 +881,29 @@ mod tests {
     }
 
     #[test]
+    fn idle_k99_keeps_its_original_sample_through_display_and_expires() {
+        const INSTANCE: &str = r"USB\VID_3837&PID_3033\K99";
+        let devices = receiver_snapshot_with_product(None, [INSTANCE], |_| Some("MCHOSE K99 V3 2.4G".into()));
+        let start = Instant::now();
+        let mut reading: halo_worker::Reading = serde_json::from_value(json!({
+            "key": "k99", "name": "MCHOSE K99 V3", "kind": "keyboard",
+            "level": 83, "charging": false, "online": true,
+            "vid": 0x3837, "pid": 0x3033, "usb_instance": INSTANCE,
+            "fresh": true, "age_ms": 0
+        })).unwrap();
+        reading.sampled_at = Some(start);
+        let now = start + Duration::from_secs(241);
+        let snapshot = halo_worker::Snapshot { generation: 1, observed: now, devices: vec![reading] };
+        let merged = merge_enhanced(&devices, &snapshot, start, now).unwrap();
+        assert_eq!(merged[0].battery, Some(83));
+        assert!(!merged[0].stale_at(now));
+        let late = start + Duration::from_secs(901);
+        assert!(merged[0].stale_at(late));
+        assert!(merge_enhanced(&devices, &snapshot, start, late).is_none());
+        assert!(merge_enhanced(&devices, &snapshot, now, now).is_none());
+    }
+
+    #[test]
     fn verified_receiver_name_is_shown_without_battery_or_charging() {
         const INSTANCE: &str = r"USB\VID_05AC&PID_024F\ZH980-RADIO";
         let devices = receiver_snapshot_with_product(None, [INSTANCE], |_| Some("2.4G Dongle".into()));
@@ -866,6 +972,18 @@ mod tests {
     }
 
     #[test]
+    fn ajazz_aj159_nl_enhancement_targets_the_receiver_only() {
+        let devices = receiver_snapshot(None, [
+            r"USB\VID_7768&PID_6426\RADIO",
+            r"USB\VID_7768&PID_6D26\CABLE",
+        ]);
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "黑爵 AJ159 NL 星闪接收器");
+        let target = enhancement_receiver(&devices[0]).unwrap();
+        assert_eq!((target.vid, target.pid), (0x7768, 0x6426));
+    }
+
+    #[test]
     fn receiver_snapshot_native_catalog_covers_all_without_plugin() {
         let rows = builtin_data();
         let instances: Vec<_> = rows
@@ -887,6 +1005,35 @@ mod tests {
                 .unwrap();
             assert_eq!(Some(device.name.as_str()), row["name"].as_str());
         }
+    }
+
+    #[test]
+    #[cfg(feature="sdk-js")]
+    fn smart_match_scanner_skips_child_interfaces_and_rejects_cached_enumeration() {
+        let store = Store::default();
+        let first = store.request_match();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let (_events, changes) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        let service = crate::bt::Service {rx,stop:stop.clone(),airpods_active:None};
+        let worker_store = store.clone();
+        let worker = std::thread::spawn(move || {
+            let done = AtomicBool::new(false);
+            run_scans(tx,stop,worker_store,||{},changes,Duration::from_secs(60),
+                || (!done.swap(true,Ordering::Relaxed)).then(||
+                    vec![r"USB\VID_046D&PID_C548\EXAMPLE".into(),
+                         r"usb\vid_046d&pid_c548\example".into(),
+                         r"USB\VID_046D&PID_C548&MI_01\HID".into()]),
+                |_|None);
+        });
+        let rows = first.recv_timeout(Duration::from_secs(4)).unwrap();
+        assert_eq!(rows.len(),1);
+        assert!(rows[0].known);
+        assert_eq!(rows[0].usb,"046D:C548");
+        let second=store.request_match();
+        assert!(matches!(second.recv_timeout(Duration::from_secs(4)),Err(mpsc::RecvTimeoutError::Disconnected)));
+        drop(service);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1077,6 +1224,27 @@ mod tests {
     }
 
     #[test]
+    fn wireless_mouse_and_keyboard_receivers_use_specific_identities() {
+        for (hardware, product, expected) in [
+            ("3554&PID_FA09", "Hi86 Keyboard", "LEOBOG Hi86"),
+            ("3554&PID_FA09", "2.4G Wireless Receiver", "CompX"),
+            ("3837&PID_1018", "MCHOSE A7 V3", "迈从 A7 V3"),
+            ("3837&PID_3033", "MCHOSE K99 V3 2.4G", "迈从 K99 V3"),
+            ("3837&PID_3033", "MCHOSE G75 V2 2.4G", "迈从 2.4G 键盘"),
+            ("36B0&PID_3002", "Wireless 2.4G Dongle", "36B0:3002"),
+            ("0B05&PID_1DBF", "ROG GLADIUS IV ACE", "ROG Gladius IV Ace"),
+            ("1532&PID_00B3", "", "雷蛇 HyperPolling"),
+            ("1532&PID_00C1", "", "雷蛇 Viper V3 Pro"),
+        ] {
+            let usb = format!(r"USB\VID_{hardware}\RADIO");
+            let devices = receiver_snapshot_with_product(None, [usb], |_| Some(product.into()));
+            assert_eq!(devices.len(), 1, "{hardware}");
+            assert!(devices[0].name.starts_with(expected), "{}", devices[0].name);
+            assert!(devices[0].battery.is_none());
+        }
+    }
+
+    #[test]
     fn mchose_1018_labels_each_receiver_before_battery_is_available() {
         let manifest = json!({
             "id": "daozai.wireless-receivers", "api_version": 1, "version": "1.5.5",
@@ -1098,6 +1266,34 @@ mod tests {
             });
             assert_eq!(devices.iter().map(|d| d.name.as_str()).collect::<Vec<_>>(), expected);
             assert!(devices.iter().all(|device| device.battery.is_none() && device.reading.is_none()));
+        }
+    }
+
+    #[test]
+    fn ocean_sound_requires_the_product_and_both_interfaces() {
+        let interfaces=[(Some(2),0x000c,1),(Some(3),0xff00,0x55aa)];
+        let name="OceanSound MTM SUB";
+        assert!(ocean_sound(0x8888,0x1717,name,&interfaces));
+        assert!(!ocean_sound(0x8888,0x1717,"USB Audio",&interfaces));
+        assert!(!ocean_sound(0x8888,0x1717,name,&interfaces[..1]));
+        assert!(!ocean_sound(0x8888,0x1718,name,&interfaces));
+        assert!(receiver_snapshot_with_product(None,[r"USB\VID_8888&PID_1717\TEST"],|_|Some(name.into())).is_empty());
+    }
+
+    #[test]
+    fn v98_pro_only_uses_the_matching_shared_receiver() {
+        let instance=r"USB\VID_320F&PID_5088\TEST";
+        let mut battery=usb_battery::Poller::new();
+        for (product,matched) in [
+            ("VGN V98 PRO 2.4G Dongle",true), ("VGN S99 2.4G Dongle",false),
+            ("VGN V98 PRO V4",false), ("VXE V87",false), ("",false),
+        ] {
+            let devices=receiver_snapshot_with_product(None,[instance],|_| Some(product.into()));
+            assert_eq!(devices[0].name,if matched {"VGN V98 Pro 2.4G 接收器"} else {"2.4G 键盘接收器"});
+            for enhanced in [false,true] {
+                battery.sync(&devices,None,Instant::now(),enhanced);
+                assert_eq!(battery.protocol(&devices[0].id).is_some(),matched);
+            }
         }
     }
 

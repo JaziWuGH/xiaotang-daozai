@@ -546,14 +546,20 @@ class VgnFalcon3Provider(_VerifiedReceiverProvider):
     kind = "mouse"
     receiver = 0x391D, 0x1A2A
     usage = 0xFFA0, 2
-    report_lengths = 33, 33, None
+    report_lengths = None, None, None
     report_proof = "vgn_falcon3_verified"
 
     def read_battery(self, device):
-        request = b"\xa0\x02\x25".ljust(33, b"\0")
+        caps = device.get_report_lengths()
+        size = caps["input"]
+        if size not in (33, 64) or caps["output"] != size:
+            return None
+        # 探索版的 64 字节报告用 A0 查询、A1 回应，旧版的收发均为 A0。
+        request = b"\xa0\x02\x25".ljust(size, b"\0")
+        header = b"\xa1\x02\x25" if size == 64 else request[:3]
 
         def decode(reply):
-            if len(reply) == 33 and reply[:3] == request[:3] and 1 <= reply[3] <= 100:
+            if len(reply) == size and reply[:3] == header and 1 <= reply[3] <= 100:
                 return reply[3], None
             return None
 
@@ -942,6 +948,36 @@ class EweadnX23Provider(_PassiveBatteryProvider):
             reply = reply[1:]
         if len(reply) == 31 and any(reply) and reply[3] <= 100:
             return reply[3]
+        return None
+
+
+class AjazzAj159NlProvider(_VerifiedReceiverProvider):
+    # 接收器的状态查询和异步电量上报，未确认的有线接口不参与。
+    # https://github.com/Renly1994/xiaotang-daozai/issues/267#issuecomment-7872997196
+    name = "ajazz_aj159_nl"
+    device_name = "黑爵 AJ159 NL 星闪版"
+    kind = "mouse"
+    receiver = 0x7768, 0x6426
+    usage = 0xFFB2, 1
+    interfaces = (1,)
+    report_lengths = 64, 64, 0
+    report_proof = "aj159_nl_report_verified"
+
+    def read_battery(self, device):
+        return _read_interrupt_battery(device, b"\x06\x05".ljust(64, b"\0"), self.decode)
+
+    @staticmethod
+    def decode(reply):
+        if len(reply) != 64:
+            return None
+        if reply.startswith(b"\x06\x05\x24\x00\x00\x01\x00\x26\x6D\x0F\x10") and reply[12] == 1:
+            level, charging = reply[13:15]
+        elif reply.startswith(b"\x06\xFA\x03\x00\x00\x03"):
+            level, charging = reply[6:8]
+        else:
+            return None
+        if level <= 100 and charging in (0, 1):
+            return level, charging == 1
         return None
 
 

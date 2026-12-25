@@ -302,7 +302,41 @@ pub(crate) fn log_native(source:&str,track:&str,artist:&str,outcome:&str,elapsed
     crate::resources::append_log(&crate::model::config_dir().join("diagnostics"),"lyrics.log",&line);
 }
 
-/// 返回歌词及是否仍需等待酷狗缓存；等待期间复用已有歌词，不重复访问在线服务。
+/// 播放器可能在在线查询之后才写好缓存。缺少定位文件所需的歌曲信息时不安排复查。
+pub(crate) enum PlayerCache {
+    Kugou,
+    #[cfg(windows)]
+    Bodian(u64),
+    #[cfg(windows)]
+    Kuwo,
+}
+
+impl PlayerCache {
+    pub(crate) fn for_song(source:&str,artist:&str,song_id:Option<u64>)->Option<Self>{
+        if source.to_ascii_lowercase().contains("kugou"){return Some(Self::Kugou);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("bodian_pc.exe"){return song_id.filter(|id|*id!=0).map(Self::Bodian);}
+        #[cfg(windows)]
+        if source.eq_ignore_ascii_case("kwmusic.exe") && !artist.is_empty(){return Some(Self::Kuwo);}
+        #[cfg(not(windows))]
+        let _=(artist,song_id);
+        None
+    }
+
+    pub(crate) fn read(self,track:&str,artist:&str,duration:f64)->Option<Lyrics>{
+        let (player,lyrics)=match self {
+            Self::Kugou=>("酷狗",kugou_cache::read(track,artist,duration)),
+            #[cfg(windows)]
+            Self::Bodian(id)=>("波点",crate::smtc::bodian::read_lyrics(id)),
+            #[cfg(windows)]
+            Self::Kuwo=>("酷我",crate::smtc::kuwo::read_lyrics(track,artist)),
+        };
+        trace(||format!("{player}本地:{}",if lyrics.is_some(){"命中"}else{"无"}));
+        lyrics
+    }
+}
+
+/// 返回歌词及是否仍需等待播放器缓存；等待期间复用已有歌词，不重复访问在线服务。
 pub fn fetch_for_display(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>,cached:Option<Lyrics>)->Result<(Lyrics,bool),FetchError>{
     fetch_for_display_with(source,track,artist,duration,song_id,cached,false)
 }
@@ -313,19 +347,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
     let _skip=SkipNegative::set(manual);
     let started=std::time::Instant::now();
     let result=(||{
-        if source.to_ascii_lowercase().contains("kugou"){
-            if let Some(lyrics)=kugou_cache::read(track,artist,duration){trace(||"酷狗本地:命中".into());return Ok((lyrics,false));}
-            trace(||"酷狗本地:无".into());
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("bodian_pc.exe") {
-            if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok((lyrics,false));}
-            return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
-        }
-        #[cfg(windows)]
-        if source.eq_ignore_ascii_case("kwmusic.exe") {
-            if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok((lyrics,false));}
+        if let Some(cache)=PlayerCache::for_song(source,artist,song_id){
+            if let Some(lyrics)=cache.read(track,artist,duration){return Ok((lyrics,false));}
             return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
         }
         // 元数据抖动触发的重查失败时，沿用已经显示的歌词，别把岛上的歌词清空。
@@ -353,13 +376,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
 
 /// 原生缓存优先；未缓存的新歌仍可使用已有在线来源。
 pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>)->Result<Lyrics,FetchError> {
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("kwmusic.exe") {
-        if let Some(lyrics)=crate::smtc::kuwo::read_lyrics(track,artist){trace(||"酷我本地:命中".into());return Ok(lyrics);}
-    }
-    #[cfg(windows)]
-    if source.eq_ignore_ascii_case("bodian_pc.exe") {
-        if let Some(lyrics)=song_id.and_then(crate::smtc::bodian::read_lyrics){trace(||"波点本地:命中".into());return Ok(lyrics);}
+    if let Some(cache)=PlayerCache::for_song(source,artist,song_id) {
+        if let Some(lyrics)=cache.read(track,artist,duration){return Ok(lyrics);}
     }
     if source.to_ascii_lowercase().contains("qqmusic") {
         let common=cache_path(track,artist,duration);
@@ -378,9 +396,6 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
             (Ok(lyrics),_)|(_,Ok(lyrics))=>Ok(lyrics),
             (Err(FetchError::NotFound),Err(error))|(Err(error),_)=>Err(error),
         };
-    }
-    if source.to_ascii_lowercase().contains("kugou"){
-        if let Some(lyrics)=kugou_cache::read(track,artist,duration){return Ok(lyrics);}
     }
     if source.eq_ignore_ascii_case("cloudmusic.exe"){
         if let Some(id)=song_id.filter(|id|*id>0){

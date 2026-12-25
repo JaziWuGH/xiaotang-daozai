@@ -20,6 +20,17 @@ pub(crate) const TODO_LIST_RECT: Rect = Rect::from_min_max(Pos2::new(122.0, 31.0
 const TODO_TITLE_X: f32 = 150.0;
 const TODO_TITLE_WIDTH: f32 = 179.0;
 
+pub(crate) struct ShelfReorder {
+    pub(crate) from: usize,
+    pub(crate) to: usize,
+    pub(crate) first: usize,
+    pub(crate) grab_x: f32,
+    pub(crate) edge: i8,
+    pub(crate) step_at: f64,
+}
+
+const SHELF_SLOT: f32 = 68.0;
+
 struct TodoRowText {
     lines: Vec<String>,
     tag: String,
@@ -161,8 +172,16 @@ impl App {
     // ================= 音乐 =================
     pub(crate) fn page_music(&mut self, c: &Card, _env: &Env, cmds: &mut Vec<Cmd>) {
         let np=self.media.clone();
+        if np.title.is_empty() {
+            if self.music_launcher.draw(c,&self.settings,cmds) {
+                self.open_page_settings(crate::app::MUSIC_PAGE);
+                self.music_picker.show(c.ui.ctx());
+            }
+            return;
+        }
+        let song=np.is_music();
         let has=!np.title.is_empty();
-        let with_lyrics=has && self.show_lyrics;
+        let with_lyrics=self.show_lyrics && song;
         let glassy=self.glassy();
         let glass_gpu=c.live && self.glass_controls_ready();
         let ctx=c.ui.ctx().clone();
@@ -179,48 +198,33 @@ impl App {
         // 封面 + 曲名整块可点：切回正在播放的客户端（没运行就拉起）。
         // 拆成两块：封面在左侧，可以顶到卡片上沿；文字区必须从日期/时钟那一行下面开始，
         // 否则卡片关掉歌词撑大后，热区会盖住顶部时间。宽度都跟着内容走，不做悬停高亮。
-        let art_open=has.then(||c.hit(40.0,art_y-1.0,art_size+2.0,art_size+2.0,"m-open-art"));
-        let (text_x,text_w)=if with_lyrics {(99.0,127.0)}else{(121.0,220.0)};
-        let text_open=has.then(||c.hit(text_x,30.0,text_w,if with_lyrics {40.0}else{49.0},"m-open-app"));
         if let Some((image,texture))=&self.music_artwork {
             let [w,h]=image.size;
             let (uw,vh)=if w>h {(h as f32/w as f32,1.0)}else{(1.0,w as f32/h as f32)};
             let uv=Rect::from_center_size(Pos2::new(0.5,0.5),egui::vec2(uw,vh));
             c.painter.add(egui::epaint::RectShape::filled(c.rect(44.0,art_y,art_size,art_size),10.0*c.s,Color32::WHITE).with_texture(texture.id(),uv));
-        } else if has {
+        } else {
             let (a,b)=cover_colors(&np.title);
             let cc=c.clipped(44.0,art_y,art_size,art_size);
             cc.vgrad(44.0,art_y,art_size,art_size,10.0,a,b);
             paint::note(&cc,44.0+art_size/2.0,art_y+art_size/2.0,art_size*0.39,Color32::from_white_alpha(235));
-        } else {
-            c.fill(44.0,13.0,62.0,62.0,13.0,Color32::from_rgb(25,25,27));
-            paint::note(c,75.0,44.0,26.0,Color32::from_rgb(110,110,114));
         }
-        if glassy && has {
+        if glassy {
             c.stroke(44.0,art_y,art_size,art_size,10.0,1.2,Color32::from_white_alpha(70));
         }
+        if song {self.music_cover_button(c,44.0,art_y,art_size,false,cmds);}
 
-        if !has {
-            c.text(121.0,47.0,crate::tr!("暂无音乐", "No music playing"),14.0,W::Bold,theme::WHITE,H::Left);
-            // 没音乐时封面不是「打开正在播放的客户端」，而是把装好的播放器列出来挑一个。
-            c.text(121.0,68.0,crate::tr!("点封面启动播放器", "Click the cover to start a player"),10.0,W::Regular,Color32::from_gray(112),H::Left);
-            let pick=c.hit(39.0,11.0,72.0,66.0,"m-pick-player");
-            if pick.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(crate::tr!("选择播放器", "Choose a player")).clicked() && !over_menu {
-                if menu_open {self.close_player_menu();} else {self.open_player_menu();}
-            }
-        } else {
-            let text_x=if with_lyrics {99.0}else{121.0};
-            let text_width=if with_lyrics {123.0}else{220.0};
-            let title_size=if with_lyrics {12.0}else{14.0};
-            c.text(text_x,if with_lyrics {41.0}else{53.0},&c.fit(&np.title,title_size,W::Bold,text_width),title_size,W::Bold,theme::WHITE,H::Left);
-            c.text(text_x,if with_lyrics {57.0}else{67.0},&c.fit(&np.artist,size::BODY,W::Regular,text_width),size::BODY,W::Regular,theme::GRAY,H::Left);
-            if with_lyrics {self.draw_music_lyrics(c);}
-        }
+        let text_x=if with_lyrics {99.0}else{121.0};
+        let text_width=if with_lyrics {123.0}else{220.0};
+        let title_size=if with_lyrics {12.0}else{14.0};
+        c.text(text_x,if with_lyrics {41.0}else{53.0},&c.fit(&np.title,title_size,W::Bold,text_width),title_size,W::Bold,theme::WHITE,H::Left);
+        c.text(text_x,if with_lyrics {57.0}else{67.0},&c.fit(&np.artist,size::BODY,W::Regular,text_width),size::BODY,W::Regular,theme::GRAY,H::Left);
+        if with_lyrics {self.draw_music_lyrics(c);}
 
-        let tc=if has {theme::WHITE}else{Color32::from_rgb(78,78,82)};
+        let tc=theme::WHITE;
         let (bx,bw,by)=if with_lyrics {(44.0,176.0,82.0)}else{(96.0,221.0,92.6)};
         let bar=c.hit_drag(bx-4.0,by-7.0,bw+8.0,14.0,"m-seek");
-        let seek_position=if has && np.duration>0.0 && (bar.is_pointer_button_down_on() || bar.clicked() || bar.drag_stopped()) {
+        let seek_position=if np.duration>0.0 && (bar.is_pointer_button_down_on() || bar.clicked() || bar.drag_stopped()) {
             bar.interact_pointer_pos().or_else(||ctx.input(|i|i.pointer.interact_pos()))
                 .map(|pointer|((c.to_local(pointer).x-bx)/bw).clamp(0.0,1.0) as f64*np.duration)
         }else{None};
@@ -234,7 +238,7 @@ impl App {
         });
         let frac=if np.duration>0.0 {(position/np.duration).clamp(0.0,1.0) as f32}else{0.0};
         #[cfg(all(windows, feature = "sdk-material"))]
-        if has && np.duration>0.0 {
+        if np.duration>0.0 {
             let x=bx+bw*frac;
             if glass_gpu {
                 c.material_control(&bar,c.rect(x-14.0,by-10.0,28.0,20.0),10.0,ControlRole::Seek);
@@ -246,23 +250,22 @@ impl App {
         c.text(44.0,time_y,&mmss(position),time_size,W::Regular,tc,H::Left);
         c.text(right,time_y,&end_time(np.duration,has),time_size,W::Regular,tc,H::Right);
         let (bh,_)=c.hover_t(&bar);
-        let bh=if has {bh}else{0.0};
         let th=lerp(3.5,5.0,bh);
-        if glassy && has {
+        if glassy {
             paint::glass_groove(c,bx,by-th/2.0,bw,th);
         } else {
-            c.fill(bx,by-th/2.0,bw,th,th/2.0,if has {Color32::from_gray(90)}else{theme::TRACK});
+            c.fill(bx,by-th/2.0,bw,th,th/2.0,Color32::from_gray(90));
         }
         if !glassy && self.effective_skin()==crate::model::Skin::Fluid {
             let head=bx+bw*frac;
             let hot=if bar.is_pointer_button_down_on(){1.0}else if np.playing{0.62}else{0.45};
-            if has && frac>0.0 {
+            if frac>0.0 {
                 c.fill(bx,by-th/2.0,bw*frac,th,th/2.0,self.fluid.tint_color(0.78));
                 paint::chase(c,bx,head,by,th,self.fluid.tint_color(0.30),hot);
             }
             if c.live {
                 let pos=c.pos(head,by)-self.fluid_origin;
-                self.fluid.set_seek((has && frac>0.0).then_some((pos.x,pos.y)),hot);
+                self.fluid.set_seek((frac>0.0).then_some((pos.x,pos.y)),hot);
             }
         }else{
         if frac>0.0 {c.fill(bx,by-th/2.0,(bw*frac).max(th),th,th/2.0,theme::WHITE);}
@@ -280,11 +283,11 @@ impl App {
         }
 
         let y=118.0;
-        let ic=if has {theme::WHITE}else{Color32::from_rgb(88,88,92)};
+        let ic=theme::WHITE;
         let btn=|x:f32,w:f32,id:&str,enabled:bool,#[cfg(all(windows, feature = "sdk-material"))] role:ControlRole| {
             let response=c.hit(x-w/2.0,y-12.0,w,24.0,id);
             let (hover,pressed)=c.hover_t(&response);
-            let lens_enabled=enabled || (glassy && has);
+            let lens_enabled=enabled || glassy;
             let radius=if glassy {11.5}else{12.5};
             #[cfg(all(windows, feature = "sdk-material"))]
             if lens_enabled && (!glassy || glass_gpu) {
@@ -293,7 +296,7 @@ impl App {
             let card=c.scaled(x,y,if glassy {self.glass_control_scale(&response,pressed)}else{1.0-0.1*pressed});
             if lens_enabled && glassy && !glass_gpu {
                 paint::glass_disc(&card,x,y,radius,0.16+hover*0.74);
-            } else if has && hover>0.01 {
+            } else if hover>0.01 {
                 let from=glass_gpu.then(||paint::chrome_mark(c));
                 c.faded(hover).circle(x,y,radius,Color32::from_white_alpha(if glass_gpu {14}else{20}));
                 if let Some(from)=from {paint::chrome_since(c,from);}
@@ -316,9 +319,9 @@ impl App {
         }
         let (previous,previous_card)=btn(162.0,30.0,"m-prev",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Prev);
         paint::skip(&previous_card,162.0,y,-1.0,ic);
-        let (play,play_card)=btn(210.5,30.0,"m-play",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
+        let (play,play_card)=btn(210.5,30.0,"m-play",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
         paint::play_pause(&play_card,211.0,y,if glassy {12.5}else{15.0},playing_t,ic);
-        let (next,next_card)=btn(258.0,30.0,"m-next",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
+        let (next,next_card)=btn(258.0,30.0,"m-next",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
         paint::skip(&next_card,258.0,y,1.0,ic);
         // 音量：跟网易云一样，鼠标移到喇叭上就浮出竖条；点喇叭本身是静音。
         let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",has&&self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
@@ -326,7 +329,7 @@ impl App {
         paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
         let hint=if self.music_volume_ui.is_some(){crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
         let volume_button=volume_button.on_hover_text(hint);
-        if c.live && has && self.music_volume_ui.is_some() {
+        if c.live && self.music_volume_ui.is_some() {
             if volume_button.clicked(){self.music_volume_open=!self.music_volume_open;}
             if volume_button.hovered(){
                     let delta=c.ui.ctx().input(|i|i.raw_scroll_delta.y);
@@ -349,7 +352,7 @@ impl App {
             }
         }
         // 岛上歌词是横向的，只在顶部停靠时提供。
-        if has && !self.side() {
+        if !self.side() {
             let on=self.settings.island_lyrics;
             let (button,button_card)=paint::material_capsule(c,279.0,108.0,68.0,20.0,"m-island-lyrics",
                 if on {Color32::from_gray(39)}else{Color32::from_gray(22)},Color32::from_gray(47),
@@ -365,15 +368,6 @@ impl App {
                 self.settings.island_lyrics=!self.settings.island_lyrics;
                 self.settings.save();
             }
-        }
-        if has {
-            let label=crate::smtc::app_label(&np.source);
-            let mut activate=false;
-            for open in [art_open,text_open].into_iter().flatten() {
-                let response=open.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("打开/收起{label}"));
-                activate|=!over_volume && response.clicked();
-            }
-            if activate {cmds.push(Cmd::ActivatePlayer(np.source.clone()));}
         }
         // 有歌了就自动收起清单，别挡着曲目信息。
         if has && self.player_menu_open() {self.close_player_menu();}
@@ -1007,7 +1001,7 @@ impl App {
         let selecting = n > 0 && drag <= 0.002 && self.shelf_tools_bar(c);
         #[cfg(not(windows))]
         let selecting = false;
-        if !selecting && n>5 {c.text(209.5,121.0,&crate::tr!("{first}–{last} / {n} · 滚轮查看", "{first}–{last} / {n} · Scroll for more"; first=self.shelf_first+1,last=(self.shelf_first+5).min(n)),10.5,W::Regular,theme::DIM,H::Center);}
+        if !selecting && n>5 && self.shelf_reorder.is_none() {c.text(209.5,121.0,&crate::tr!("{first}–{last} / {n} · 滚轮查看", "{first}–{last} / {n} · Scroll for more"; first=self.shelf_first+1,last=(self.shelf_first+5).min(n)),10.5,W::Regular,theme::DIM,H::Center);}
 
         if !selecting && n > 0 {
             // 「添加」左边的「清空」：第一次点变红，3 秒内再点才真正清空。
@@ -1044,7 +1038,7 @@ impl App {
         }
 
         let body = c.faded(lerp(1.0, 0.14, drag));
-        if n == 0 {
+        if self.shelf.items.is_empty() {
             let a = 1.0 - drag;
             if a > 0.0 {
                 let ec = body.faded(a);
@@ -1054,18 +1048,83 @@ impl App {
                 ec.text(209.5, 108.0, crate::tr!("只记位置，不复制文件 · 点一下打开", "Stores file paths · Click to open"), size::TINY, W::Regular, theme::GRAY, H::Center);
             }
         } else {
-            self.shelf_row(&body, cmds);
+            self.shelf_row(&body, env, cmds, selecting);
         }
         if drag > 0.002 {
             self.drag_overlay(&c.faded(drag));
         }
     }
 
-    fn shelf_row(&mut self, c: &Card, cmds: &mut Vec<Cmd>) {
+    pub(crate) fn cancel_shelf_reorder(&mut self) {
+        if let Some(drag) = self.shelf_reorder.take() {
+            self.shelf_first = drag.first.min(self.shelf.items.len().saturating_sub(5));
+        }
+    }
+
+    // 整个面板都能接住排序，拖出面板松手才取消。
+    fn shelf_reorder_preview(&mut self, c: &Card, env: &Env, left: f32) -> Option<(usize, usize, f32)> {
+        let drag = self.shelf_reorder.as_mut()?;
         let n = self.shelf.items.len();
-        let slot = 68.0;
-        let center = 209.5;
-        let visible = n.min(5) as f32;
+        let (pointer, released) = c.ui.input(|i| {
+            // 同帧可能还有松手后的移动，落位以按键事件里的坐标为准。
+            for event in &i.events {
+                if let egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } = event {
+                    return (Some(*pos), true);
+                }
+            }
+            // Windows 先报告松手时，用系统鼠标位置完成这次拖动。
+            if env.primary_down == Some(false) { (env.cursor, true) } else { (i.pointer.interact_pos(), false) }
+        });
+        if released { c.ui.ctx().stop_dragging(); }
+        let Some(p) = pointer.map(|p| c.to_local(p))
+            .filter(|p| (0.0..=crate::app::PW).contains(&p.x) && (0.0..=crate::app::PH).contains(&p.y) && drag.from < n)
+        else {
+            drag.edge = 0;
+            if released { self.cancel_shelf_reorder(); }
+            return None;
+        };
+        let x = (p.x - drag.grab_x).clamp(68.0, 351.0);
+        // 提起的卡片跟随手柄，落位按鼠标所在列算。跨过分界 6 点再换位，避免松手时跳格。
+        let slot = ((p.x - left) / SHELF_SLOT).clamp(0.0, 4.0) + self.shelf_scroll.pos;
+        let to = if (slot - drag.to as f32).abs() * SHELF_SLOT <= SHELF_SLOT / 2.0 + 6.0 {
+            drag.to
+        } else {
+            slot.round() as usize
+        }.min(n-1);
+        drag.to = to;
+        if released {
+            let from = drag.from;
+            self.shelf_reorder = None;
+            if from != to {
+                let path = self.shelf.items.remove(from);
+                self.shelf.items.insert(to, path);
+                self.shelf.save();
+            }
+            return None;
+        }
+        let edge = if p.x < 60.0 && self.shelf_first > 0 { -1 }
+            else if p.x > 359.0 && self.shelf_first + 5 < n { 1 } else { 0 };
+        if edge != drag.edge {
+            drag.edge = edge;
+            drag.step_at = self.t + 0.35;
+        }
+        if edge != 0 {
+            if self.t >= drag.step_at {
+                self.shelf_first = self.shelf_first.saturating_add_signed(edge as isize);
+                drag.step_at = self.t + 0.25;
+            }
+            c.ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(drag.step_at - self.t));
+        }
+        c.ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        Some((drag.from, to, x))
+    }
+
+    fn shelf_row(&mut self, c: &Card, env: &Env, cmds: &mut Vec<Cmd>, selecting: bool) {
+        let n = self.shelf.items.len();
+        let slot = SHELF_SLOT;
+        let left = 209.5 - (n.min(5) as f32 - 1.0) * slot / 2.0;
+        let preview = if c.live { self.shelf_reorder_preview(c,env,left) } else { None };
+        let held = preview.map(|(from,_,_)|from);
         let scroll = self.shelf_scroll.pos;
         let row = c.clipped(36.0, 28.0, 347.0, 100.0);
         let dt = self.dt;
@@ -1073,18 +1132,35 @@ impl App {
         let first = (scroll as usize).min(n.saturating_sub(5));
         let range = first.saturating_sub(3)..(first+8).min(n);
         self.icons.retain(&self.shelf.items[first.saturating_sub(12)..(first+17).min(n)]);
-        self.shelf_x.retain(|p,_|self.shelf.items[range.clone()].contains(p));
-        for i in range {
+        self.shelf_x.retain(|p,_|self.shelf.items[range.clone()].contains(p) || held.is_some_and(|i| p==&self.shelf.items[i]));
+        if let Some((_,to,_)) = preview {
+            let x = left + (to as f32 - scroll) * slot;
+            row.dashed(x-30.0,31.0,60.0,76.0,9.0,1.0,theme::BLUE,0.0);
+            c.text(209.5,121.0,&crate::tr!("移到第 {index} 位 · Esc 取消", "Move to {index} · Esc to cancel"; index=to+1),10.5,W::Regular,theme::GRAY,H::Center);
+        } else if self.shelf_reorder.is_some() {
+            c.text(209.5,121.0,crate::tr!("松手取消排序", "Release to cancel"),10.5,W::Regular,theme::GRAY,H::Center);
+        }
+        // 被提起的文件最后绘制，跨过首屏后也保留它，其他文件沿用原来的位置动画让位。
+        for i in range.filter(|i| Some(*i) != held).chain(held) {
             let p = &self.shelf.items[i];
-            let target = center + (i as f32 - scroll - (visible - 1.0) / 2.0) * slot;
+            let index = match preview {
+                Some((from,to,_)) if from < i && i <= to => i-1,
+                Some((from,to,_)) if to <= i && i < from => i+1,
+                _ => i,
+            };
+            let target = left + (index as f32 - scroll) * slot;
             let age = self.shelf_born.get(p).map(|at|(self.t-at) as f32).filter(|age|*age<0.65);
             let s = if let Some(s) = self.shelf_x.get_mut(p) { s } else {
                 // 新放入的从右侧滑进来；启动时已有的直接就位
                 let start = if age.is_some_and(|t| t<0.35) { target + slot * 0.9 } else { target };
                 self.shelf_x.entry(p.clone()).or_insert_with(|| Spring::new(start, 230.0, 0.9))
             };
-            s.target = target;
-            s.step(dt);
+            if let Some((_,_,x)) = preview.filter(|(from,_,_)| *from == i) {
+                s.snap(x);
+            } else {
+                s.target = target;
+                s.step(dt);
+            }
             let x = s.pos;
             if x < 0.0 || x > 420.0 {
                 continue;
@@ -1097,8 +1173,18 @@ impl App {
             }
             let p = &p.clone();
             let r = row.hit_drag(x - 31.0, 30.0, 62.0, 78.0, ("shelf", p));
-            let show_hint=self.shelf_menu_rect.is_none() && !r.context_menu_opened() && !r.secondary_clicked();
-            if show_hint {r.clone().on_hover_text(p.display().to_string());}
+            let grip = (n > 1 && !selecting && (self.shelf_reorder.is_none() || held == Some(i)))
+                .then(|| row.hit_drag(x-31.0,30.0,17.0,19.0,("shelf-grip",p)));
+            let on_grip = grip.as_ref().is_some_and(|g| g.hovered() || g.is_pointer_button_down_on());
+            let show_hint=self.shelf_reorder.is_none() && self.shelf_menu_rect.is_none() && !r.context_menu_opened() && !r.secondary_clicked();
+            if show_hint && !on_grip {
+                let hint=p.display().to_string();
+                #[cfg(windows)]
+                let hint=if let Some(selected)=self.shelf_tools.selection.as_ref().filter(|s|s.contains(p)) {
+                    crate::tr!("{}\n拖动可一起复制所选的 {} 项", "{}\nDrag to copy all {} selected items";hint,selected.len())
+                }else{hint};
+                r.clone().on_hover_text(hint);
+            }
             let (h, pr) = row.hover_t(&r);
             let cc = row.faded(a).scaled(x, 66.0, 1.0 - 0.04 * pr);
             if let Some(t) = age {
@@ -1106,7 +1192,10 @@ impl App {
                 flash.fill(x-31.0,30.0,62.0,77.0,10.0,Color32::from_rgba_unmultiplied(50,159,250,55));
                 flash.stroke(x-31.0,30.0,62.0,77.0,10.0,1.0,theme::CYAN);
             }
-            if h > 0.01 {
+            if held == Some(i) {
+                cc.fill(x-31.0,30.0,62.0,78.0,10.0,Color32::from_rgb(31,48,67));
+                cc.stroke(x-31.0,30.0,62.0,78.0,10.0,1.0,theme::BLUE);
+            } else if h > 0.01 && self.shelf_reorder.is_none() {
                 cc.fill(x - 31.0, 30.0, 62.0, 78.0, 10.0, Color32::from_white_alpha((16.0 * h) as u8));
             }
             let lift = -2.0 * h + (1.0 - appear) * 8.0;
@@ -1120,6 +1209,14 @@ impl App {
             if let Some(selected) = &mut self.shelf_tools.selection {
                 if r.clicked() && !selected.remove(p) {selected.insert(p.clone());}
                 if selected.contains(p) {
+                    if r.drag_started() {
+                        let paths:Vec<_>=self.shelf.items.iter().filter(|path|selected.contains(*path)).cloned().collect();
+                        if paths.len()!=selected.len() || paths.iter().any(|path|!path.exists()) {
+                            self.say(crate::tr!("部分文件已移动或删除，请重新选择", "Some files were moved or deleted. Select again."));
+                        } else {
+                            cmds.push(Cmd::DragFiles(paths));
+                        }
+                    }
                     cc.stroke(x-31.0,30.0,62.0,77.0,10.0,1.0,theme::BLUE);
                     cc.circle(x+22.0,39.0,7.0,theme::BLUE);
                     paint::check(&cc,x+22.0,39.0,7.0,1.0,1.3,Color32::WHITE);
@@ -1128,7 +1225,29 @@ impl App {
                 }
                 continue;
             }
-            if r.drag_started() && p.exists() {cmds.push(Cmd::DragFile(p.clone()));}
+            if let Some(grip) = grip {
+                // 手柄只负责排序，按下就记住起点，才能接住下一帧内完成的快速拖放。
+                if grip.is_pointer_button_down_on() && c.ui.input(|i| i.pointer.primary_pressed()) {
+                    let grab_x = c.ui.input(|input| input.pointer.press_origin()).map_or(-22.5, |pos| c.to_local(pos).x-x);
+                    self.shelf_reorder = Some(ShelfReorder { from:i, to:i, first:self.shelf_first, grab_x, edge:0, step_at:0.0 });
+                    self.confirm_clear = None;
+                    c.ui.ctx().request_repaint();
+                }
+                if r.hovered() || on_grip || held == Some(i) {
+                    if on_grip {
+                        row.circle(x-22.5,39.0,7.5,Color32::from_rgb(26,84,143));
+                    }
+                    let ink = if on_grip || held == Some(i) {theme::WHITE} else {theme::GRAY};
+                    for dx in [-24.5,-20.5] {
+                        for y in [35.0,39.0,43.0] {row.circle(x+dx,y,1.2,ink);}
+                    }
+                }
+                if show_hint {
+                    grip.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(crate::tr!("拖动调整顺序", "Drag to reorder"));
+                }
+            }
+            if self.shelf_reorder.is_some() {continue;}
+            if r.drag_started() && p.exists() {cmds.push(Cmd::DragFiles(vec![p.clone()]));}
             let remove=row.hit(x+15.0,30.0,17.0,18.0,("shelf-remove",p));
             let remove_card=row.faded(a);
             remove_card.circle(x+23.5,39.0,7.5,Color32::from_rgb(55,40,46));
@@ -1292,7 +1411,7 @@ impl App {
         }
     }
 
-    fn file_icon_at(&mut self, c: &Card, p: &std::path::Path, cx: f32, cy: f32, sz: f32) {
+    pub(crate) fn file_icon_at(&mut self, c: &Card, p: &std::path::Path, cx: f32, cy: f32, sz: f32) {
         let tex=self.icons.get(c.ui.ctx(),p).and_then(|preview|preview.image);
         if let Some(tex) = tex {
             let s = tex.size_vec2();
@@ -1349,6 +1468,21 @@ impl App {
         }
     }
 
+    pub(crate) fn todo_order(&self, today:&str)->Vec<usize> {
+        if !self.settings.todo_sort_by_due { return self.todos.display_order(today); }
+        // 只调整本地待办的视图。重复待办的存档日期是首次设置时间，今天只比较时分。
+        let mut order:Vec<_>=(0..self.todos.items.len()).collect();
+        order.sort_by_cached_key(|&i| {
+            let item=&self.todos.items[i];
+            if item.done_for(today) { return (3, "", ""); }
+            if !item.scheduled_on(today) { return (2, "", ""); }
+            if let Some((day,time))=item.due.as_deref().and_then(|due|due.split_once(' ')) {
+                (0, if item.is_repeating() {today} else {day}, time)
+            } else { (1, "", "") }
+        });
+        order
+    }
+
     pub(crate) fn page_todo(&mut self, c: &Card, env: &Env, _cmds: &mut Vec<Cmd>) {
         let glassy = self.glassy();
         let bounds = TODO_LIST_RECT;
@@ -1359,14 +1493,24 @@ impl App {
         }
 
         let can_add = self.editing.is_none();
+        let clear = glassy || self.effective_skin().is_glass() || self.effective_skin().is_lens();
+        let compose = (!self.adding && can_add).then(|| c.hit(128.0, 34.0, 193.0, 18.0, "todo-compose").on_hover_cursor(egui::CursorIcon::Text));
+        let compose_hover = compose.as_ref().map_or(0.0, |hit| c.hover_t(hit).0);
+        if clear { paint::input_plate(c, egui::Rect::from_min_size(egui::pos2(129.0, 34.0), egui::vec2(192.0, 18.0)), 6.0, true, compose_hover); }
         let button = if can_add { c.clone() } else { c.faded(0.45).ghost() };
         let (add, face) = if glassy {
-            paint::glass_capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", 0.16, 0.42)
+            {
+            // 按钮上有字，玻璃下也先垫深色；悬停只加亮描边。
+            let (hit, face) = capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", Color32::from_black_alpha(158), Color32::from_black_alpha(190));
+            let (hover, _) = button.hover_t(&hit);
+            face.stroke(326.75, 34.75, 43.5, 16.5, 8.25, 1.0, paint::alpha(Color32::from_gray(200), 0.45 + 0.4 * hover));
+            (hit, face)
+        }
         } else {
             capsule(&button, 326.0, 34.0, 45.0, 18.0, "t-add", theme::BTN, theme::BTN_HOVER)
         };
         face.centered_text(348.5, 43.0, crate::tr!("添加", "Add"), size::SMALL, W::Regular, theme::WHITE, H::Center);
-        let compose = !self.adding && can_add && c.hit(128.0, 34.0, 193.0, 18.0, "todo-compose").clicked();
+        let compose = compose.is_some_and(|hit| hit.clicked());
         if add.clicked() || compose {
             if self.adding {
                 self.save_todo_input();
@@ -1381,7 +1525,7 @@ impl App {
             c.stroke(145.0, 34.0, 176.0, 18.0, 5.0, 1.0, paint::alpha(theme::BLUE, 0.65));
             if c.live { self.todo_input_rect = Some(c.rect(TODO_TITLE_X, 35.0, 168.0, 17.0)); }
         } else {
-            c.centered_text(TODO_TITLE_X, 43.0, crate::tr!("记一条待办…", "Add a task…"), size::BODY, W::Regular, theme::GRAY, H::Left);
+            c.centered_text(TODO_TITLE_X, 43.0, crate::tr!("记一条待办…", "Add a task…"), size::BODY, W::Regular, paint::hint_ink(compose_hover), H::Left);
         }
         c.fill(129.0, 54.0, 241.0, 1.0, 0.0, Color32::from_white_alpha(20));
 
@@ -1403,7 +1547,16 @@ impl App {
         }
 
         // 今天未完成优先，已完成沉底；不在今天的重复待办变暗显示、不能勾选。
-        let mut order = self.todos.display_order(&env.today);
+        let by_time=self.settings.todo_sort_by_due;
+        let (sort, face)=capsule(&button,39.0,103.0,74.0,18.0,"todo-sort",theme::BTN,theme::BTN_HOVER);
+        let label=if by_time {crate::tr!("提醒时间","Due time")} else {crate::tr!("原始顺序","Original")};
+        face.centered_text(76.0,112.0,label,size::SMALL,W::Regular,if by_time {theme::GREEN} else {theme::WHITE},H::Center);
+        if sort.on_hover_text(crate::tr!("切换本机待办排序，已完成的仍在最后", "Change the local task order. Completed tasks stay last.")).clicked() {
+            self.settings.todo_sort_by_due=!by_time;
+            self.settings.save();
+            self.todo_first=0;
+        }
+        let mut order = self.todo_order(&env.today);
         order.extend(local_count..local_count + synced_count);
         let mut top = 55.0;
         let cap = 3;
@@ -1517,6 +1670,7 @@ impl App {
             let delete = c.hit(353.0, y - 9.0, 17.0, 18.0, ("todo-delete", i)).on_hover_text(crate::tr!("删除待办", "Delete task"));
             paint::close(c, 361.5, y, 2.4, theme::GRAY);
             let mut edit_details = false;
+            let mut move_to = None;
             title.context_menu(|ui| {
                 if let Some(path) = &item.source_image {
                     if ui.button(crate::tr!("定位原图", "Locate image")).clicked() {
@@ -1526,10 +1680,28 @@ impl App {
                 }
                 if ui.button(crate::tr!("编辑与提醒…", "Edit task and reminder…")).clicked() { edit_details = true; ui.close_menu(); }
                 if ui.button(crate::tr!("取消提醒", "Remove reminder")).clicked() { self.todos.items[i].due = None; self.todos.save(); ui.close_menu(); }
-                if item.source_image.is_some() {
-                    self.shelf_menu_rect=Some(egui::Frame::menu(ui.style()).widget_rect(ui.min_rect()));
+                if can_edit && !by_time && self.task_dialog.is_none() {
+                    for (neighbor,label) in [(index.checked_sub(1),crate::tr!("上移","Move up")),
+                        (Some(index+1),crate::tr!("下移","Move down"))] {
+                        let Some(&other)=neighbor.and_then(|n|order.get(n)) else {continue;};
+                        let Some(next)=self.todos.items.get(other) else {continue;};
+                        if next.done_for(&env.today)!=checked || next.scheduled_on(&env.today)!=today_item {continue;}
+                        if ui.button(label).clicked() {
+                            move_to=Some(other);
+                            ui.close_menu();
+                        }
+                    }
                 }
+                self.shelf_menu_rect=Some(egui::Frame::menu(ui.style()).widget_rect(ui.min_rect()));
             });
+            if let Some(other)=move_to {
+                self.todos.items.swap(i,other);
+                if self.todos.try_save().is_err() {
+                    self.todos.items.swap(i,other);
+                    self.say(crate::tr!("排序保存失败，请重试","Could not save task order. Try again."));
+                }
+                break;
+            }
             if can_edit && (reminder_clicked || edit_details) {
                 self.cancel_edit();
                 self.todo_input_rect = None;
@@ -1547,7 +1719,15 @@ impl App {
                 self.todos.save();
                 break;
             }
-            if self.editing.is_none() && check.clicked() && !check.double_clicked() {
+            if self.editing.is_none() && check.clicked() {
+                // 只拦截同一位置的连点，刚切换排序或勾选另一行不应吞掉本次点击。
+                let last=egui::Id::new("todo-last-toggle");
+                let repeated=ctx.data_mut(|data|{
+                    let previous=data.get_temp::<(f64,Pos2)>(last);
+                    data.insert_temp(last,(self.t,check.rect.center()));
+                    previous.is_some_and(|(when,point)|self.t-when<0.5 && check.rect.contains(point))
+                });
+                if repeated && check.double_clicked() { top+=height; continue; }
                 if !today_item {
                     self.say(crate::tr!("{repeat}的待办，今天不用做", "Not due today ({repeat})"; repeat=crate::model::repeat_label(item.repeat)));
                 } else {
@@ -1623,7 +1803,9 @@ impl App {
             c.text(46.0,108.0,if hidden{crate::tr!("已隐藏 · 点击查看", "Click to reveal")}else{crate::tr!("点击复制", "Click to copy")},10.5,W::Regular,theme::DIM,H::Left);
             c.text(166.0,108.0,item.time.rsplit(' ').next().unwrap_or(&item.time),10.0,W::Regular,theme::GRAY,H::Right);
             c.hit(42.0,38.0,128.0,16.0,"mail-code-source").on_hover_text(crate::tr!("来自：{from}\n{subject}\n收件邮箱：{account}\n{time}", "From: {from}\n{subject}\nTo: {account}\n{time}"; from=item.from,subject=item.subject,account=item.account,time=item.time));
-            if c.hit(40.0,56.0,132.0,38.0,("mail-code",item.uid)).on_hover_text(crate::tr!("复制 {from} 的验证码", "Copy code from {from}"; from=item.from)).clicked(){if hidden{self.reveal_mail_code(raw);}else{cmds.push(Cmd::Copy(value.to_string()));self.code_copied(value);}}
+            if c.hit(40.0,56.0,132.0,64.0,("mail-code",item.uid)).on_hover_text(crate::tr!("复制 {from} 的验证码", "Copy code from {from}"; from=item.from)).clicked(){
+                if hidden {self.reveal_mail_code(raw);} else {cmds.push(Cmd::CopyCode(value.to_string()));}
+            }
         }
         use crate::mail_manage::{Action,Folder};
         let folder=self.mail.manage.folder();let trash=folder==Folder::Trash;
@@ -1845,8 +2027,7 @@ impl App {
             c.text(46.0 + w + 6.0, y, crate::tr!("点击复制", "Click to copy"), 10.5, W::Regular, theme::DIM, H::Left);
             let hit = c.hit(42.0, y - 14.0, w + 14.0 + c.text_w(crate::tr!("点击复制", "Click to copy"), 10.5, W::Regular), 24.0, ("mail-detail-code", item.uid));
             if hit.clicked() {
-                cmds.push(Cmd::Copy(code.clone()));
-                self.code_copied(code);
+                cmds.push(Cmd::CopyCode(code.clone()));
             }
         }
     }

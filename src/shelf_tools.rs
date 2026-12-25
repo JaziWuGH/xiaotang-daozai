@@ -280,8 +280,8 @@ impl App {
                 "shelf-tools",
                 crate::tr!("文件处理", "Tools"),
                 crate::tr!(
-                    "选择文件打包、压缩图片、缩小或拼长图",
-                    "Select files to zip, compress, resize or stitch"
+                    "勾选文件后可一起拖出、打包、压缩图片、缩小或拼长图",
+                    "Select files to drag out together, zip, compress, resize or stitch"
                 ),
                 true,
             ) {

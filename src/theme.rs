@@ -70,27 +70,6 @@ pub mod size {
     pub const TINY: f32 = 10.0; // 脚注、坐标轴
 }
 
-struct Face {
-    path: PathBuf,
-    index: u32,
-}
-
-fn find(cands: &[(&str, u32)], dirs: &[PathBuf]) -> Option<Face> {
-    for (name, index) in cands {
-        let p = Path::new(name);
-        if p.is_absolute() && p.exists() {
-            return Some(Face { path: p.to_path_buf(), index: *index });
-        }
-        for d in dirs {
-            let q = d.join(name);
-            if q.exists() {
-                return Some(Face { path: q, index: *index });
-            }
-        }
-    }
-    None
-}
-
 fn font_dirs() -> Vec<PathBuf> {
     let mut v = Vec::new();
     if let Ok(d) = std::env::var("DAOZAI_FONT_DIR") {
@@ -117,6 +96,8 @@ fn font_dirs() -> Vec<PathBuf> {
 
 /// 装载三档字重。每档 = 拉丁字体 + 中文回退 + 韩文回退；缺哪个就跳过，最后兜底 egui 内置字体。
 pub fn load_fonts(ctx: &egui::Context) {
+    // 放大时按需生成字形，避免每次切换倍率都预先栅格化整套常用字符。
+    ctx.options_mut(|options| options.preload_font_glyphs = false);
     ctx.set_fonts(shared_fonts().clone());
 }
 
@@ -203,62 +184,79 @@ impl MappedFont {
     }
 }
 
-fn font_bytes(path:&Path)->Option<&'static [u8]>{
+fn font_bytes(path:&Path,index:u32,sample:&str)->Option<&'static [u8]>{
+    use ab_glyph::{Font, FontRef};
+    let usable = |bytes: &[u8]| FontRef::try_from_slice_and_index(bytes, index)
+        .is_ok_and(|font| sample.chars().all(|ch| font.glyph_id(ch).0 != 0));
     #[cfg(windows)]
     if let Ok(mapped)=MappedFont::open(path){
+        if !usable(&mapped.bytes) { return None; }
         // 所有字体由进程级 OnceLock 持有，映射和只读句柄与排版器同寿命。
         let mapped=Box::leak(Box::new(mapped));return Some(&mapped.bytes);
     }
-    Some(Box::leak(std::fs::read(path).ok()?.into_boxed_slice()))
+    let bytes = std::fs::read(path).ok()?;
+    if !usable(&bytes) { return None; }
+    Some(Box::leak(bytes.into_boxed_slice()))
 }
 
 /// 微软喜马拉雅体的字形比同字号的中文小一圈，放大后藏文与中文、英文大致等高。
 const TIBETAN_SCALE: f32 = 1.35;
 
 fn build_fonts()->FontDefinitions {
-    let dirs = font_dirs();
-    let latin = [
-        find(&[("segoeui.ttf", 0), ("selawk.ttf", 0)], &dirs),
-        find(&[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)], &dirs),
-        find(&[("segoeuib.ttf", 0), ("selawkb.ttf", 0)], &dirs),
+    build_fonts_in(&font_dirs())
+}
+
+fn build_fonts_in(dirs: &[PathBuf]) -> FontDefinitions {
+    let latin: [&[(&str, u32)]; 3] = [
+        &[("segoeui.ttf", 0), ("selawk.ttf", 0)],
+        &[("seguisb.ttf", 0), ("selawksb.ttf", 0), ("segoeuib.ttf", 0)],
+        &[("segoeuib.ttf", 0), ("selawkb.ttf", 0)],
     ];
-    let cjk = [
-        find(&[("msyh.ttc", 1), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2)], &dirs),
-        find(&[("msyhbd.ttc", 1), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2)], &dirs),
+    let cjk: [&[(&str, u32)]; 3] = [
+        &[("msyh.ttc", 1), ("msyh.ttc", 0), ("NotoSansSC-Regular.otf", 0), ("NotoSansCJK-Regular.ttc", 2),
+          ("NotoSansSC-VF.ttf", 0), ("Deng.ttf", 0), ("simhei.ttf", 0), ("simsun.ttc", 0)],
+        &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0), ("NotoSansSC-Medium.otf", 0), ("NotoSansCJK-Medium.ttc", 2)],
+        &[("msyhbd.ttc", 1), ("msyhbd.ttc", 0), ("NotoSansSC-Bold.otf", 0), ("NotoSansCJK-Bold.ttc", 2)],
     ];
     // 韩文谚文：微软雅黑不含 Hangul（U+AC00..U+D7A3），需要专门回退。
     // Malgun Gothic 是 Windows 韩文 UI 标准字体；NanumGothic 为常见替代；
     // Noto Sans KR 供 Linux/自定义字体目录（DAOZAI_FONT_DIR、exe 旁 fonts\）使用。
-    let kr = [
-        find(&[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NanumGothic-Regular.ttf", 0)], &dirs),
-        find(&[("malgunbd.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NanumGothic-Bold.ttf", 0)], &dirs),
-        find(&[("malgunbd.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NanumGothic-Bold.ttf", 0)], &dirs),
+    let kr: [&[(&str, u32)]; 3] = [
+        &[("malgun.ttf", 0), ("NotoSansKR-Regular.otf", 0), ("NanumGothic-Regular.ttf", 0), ("NotoSansCJK-Regular.ttc", 1)],
+        &[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NanumGothic-Bold.ttf", 0), ("NotoSansCJK-Bold.ttc", 1)],
+        &[("malgunbd.ttf", 0), ("malgun.ttf", 0), ("NotoSansKR-Bold.otf", 0), ("NanumGothic-Bold.ttf", 0), ("NotoSansCJK-Bold.ttc", 1)],
     ];
     // 日文深回退：雅黑已含假名与常用汉字（日文歌词基本可显示），
     // 这里补雅黑缺失的日文特有字形；Yu Gothic 是 Windows 日文 UI 标准字体。
-    let jp = [
-        find(&[("YuGothR.ttc", 0), ("NotoSansJP-Regular.otf", 0)], &dirs),
-        find(&[("YuGothM.ttc", 0), ("NotoSansJP-Medium.otf", 0)], &dirs),
-        find(&[("YuGothB.ttc", 0), ("NotoSansJP-Bold.otf", 0)], &dirs),
+    let jp: [&[(&str, u32)]; 3] = [
+        &[("YuGothR.ttc", 0), ("NotoSansJP-Regular.otf", 0)],
+        &[("YuGothM.ttc", 0), ("NotoSansJP-Medium.otf", 0)],
+        &[("YuGothB.ttc", 0), ("NotoSansJP-Bold.otf", 0)],
     ];
 
     // 藏文：前面几种字体都没有藏文字形（#200）。微软喜马拉雅体的下加字、元音符号本身不占宽度、叠在前一个字上，
     // 不做复杂排版也能拼出常见的叠字；它的字形偏小，放大到与中文大致等高。只有一档字重，三档共用。
-    let tibetan = find(&[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)], &dirs);
+    let tibetan = &[("himalaya.ttf", 0), ("NotoSerifTibetan-Regular.ttf", 0), ("NotoSansTibetan-Regular.ttf", 0)];
 
     let mut fonts = FontDefinitions::default();
     let mut cache: Vec<(PathBuf, u32, String)> = Vec::new();
-    let mut add = |fonts: &mut FontDefinitions, face: &Option<Face>, key: String| -> Option<String> {
-        let face = face.as_ref()?;
-        if let Some((_, _, k)) = cache.iter().find(|(p, i, _)| *p == face.path && *i == face.index) {
-            return Some(k.clone());
+    let mut add = |fonts: &mut FontDefinitions, candidates: &[(&str, u32)], key: String, sample: &str| {
+        for &(name, index) in candidates {
+            for dir in dirs {
+                let path = dir.join(name);
+                if let Some((_, _, k)) = cache.iter().find(|(p, i, _)| *p == path && *i == index) {
+                    return Some(k.clone());
+                }
+                if !path.is_file() { continue; }
+                let Some(bytes) = font_bytes(&path, index, sample) else { continue };
+                let mut data = FontData::from_static(bytes);
+                data.index = index;
+                fonts.font_data.insert(key.clone(), Arc::new(data));
+                cache.push((path, index, key.clone()));
+                return Some(key);
+            }
         }
-        let mut d = FontData::from_static(font_bytes(&face.path)?);
-        d.index = face.index;
-        fonts.font_data.insert(key.clone(), Arc::new(d));
-        cache.push((face.path.clone(), face.index, key.clone()));
-        Some(key)
+        None
     };
 
     let builtin = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -269,19 +267,21 @@ fn build_fonts()->FontDefinitions {
     ];
     for (i, fam) in families.iter().enumerate() {
         let mut list = Vec::new();
-        if let Some(k) = add(&mut fonts, &latin[i], format!("latin{i}")) {
+        if let Some(k) = add(&mut fonts, latin[i], format!("latin{i}"), "A") {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &cjk[i], format!("cjk{i}")) {
+        // 字体替换后文件名可能没变，需核对实际字形。缺少粗体时复用已验证的常规字重。
+        if let Some(k) = add(&mut fonts, cjk[i], format!("cjk{i}"), "岛仔设置")
+            .or_else(|| fonts.font_data.contains_key("cjk0").then(|| "cjk0".to_owned())) {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &jp[i], format!("jp{i}")) {
+        if let Some(k) = add(&mut fonts, &jp[i], format!("jp{i}"), "あ") {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &kr[i], format!("kr{i}")) {
+        if let Some(k) = add(&mut fonts, kr[i], format!("korean{i}"), "한") {
             list.push(k);
         }
-        if let Some(k) = add(&mut fonts, &tibetan, "tibetan".into()) {
+        if let Some(k) = add(&mut fonts, tibetan, "tibetan".into(), "ཀ") {
             if let Some(data) = fonts.font_data.get_mut(&k) {
                 if data.tweak.scale == 1.0 { Arc::make_mut(data).tweak.scale = TIBETAN_SCALE; }
             }
@@ -345,6 +345,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn chinese_fallback_skips_invalid_fonts_and_covers_all_weights() {
+        let dir = std::env::temp_dir().join(format!("daozai-cjk-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        let system = std::path::PathBuf::from(std::env::var_os("WINDIR").unwrap()).join("Fonts");
+        std::fs::write(dir.join("msyhbd.ttc"), b"invalid").unwrap();
+        std::fs::copy(system.join("segoeui.ttf"), dir.join("NotoSansSC-Regular.otf")).unwrap();
+        std::fs::copy(system.join("simsun.ttc"), dir.join("simsun.ttc")).unwrap();
+        let fonts = super::build_fonts_in(std::slice::from_ref(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        let ctx = eframe::egui::Context::default();
+        ctx.set_fonts(fonts);
+        let _ = ctx.run(Default::default(), |ctx| {
+            for weight in [super::W::Regular, super::W::Semibold, super::W::Bold] {
+                let font = super::font(14.0, weight);
+                for ch in "岛仔设置".chars() {
+                    assert!(ctx.fonts(|fonts| fonts.has_glyph(&font, ch)), "{font:?} 缺少 {ch}");
+                }
+            }
+        });
     }
 
     #[cfg(windows)]

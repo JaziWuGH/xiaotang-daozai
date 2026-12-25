@@ -99,6 +99,90 @@ fn studio_reflections(uv: vec2<f32>, size: vec2<f32>, phase: f32, open: f32, dis
     return shaped * (1.0 - smoothstep(0.0, 24.0, d));
 }
 
+// ---------- 落雪：同一块透镜，边缘结霜，雪花落到下沿积起来 ----------
+fn snow_hash(q: vec2<f32>) -> f32 {
+    var v = fract(q * vec2<f32>(123.34, 456.21));
+    v += dot(v, v + 45.32);
+    return fract(v.x * v.y);
+}
+fn snow_hash3(q: vec2<f32>) -> vec3<f32> {
+    return vec3<f32>(snow_hash(q), snow_hash(q + 17.1), snow_hash(q + 41.7));
+}
+fn snow_noise(q: vec2<f32>) -> f32 {
+    let i = floor(q);
+    let f = fract(q);
+    let s = f * f * (3.0 - 2.0 * f);
+    return mix(mix(snow_hash(i), snow_hash(i + vec2<f32>(1.0, 0.0)), s.x),
+        mix(snow_hash(i + vec2<f32>(0.0, 1.0)), snow_hash(i + 1.0), s.x), s.y);
+}
+fn fall(high: f32, low: f32, v: f32) -> f32 {
+    return 1.0 - smoothstep(low, high, v);
+}
+fn snow_blur(p: vec2<f32>, r: f32) -> vec3<f32> {
+    var sum = sample_backdrop(p) * 2.0;
+    for (var i = 0; i < 8; i += 1) {
+        let a = f32(i) * 0.7853982;
+        sum += sample_backdrop(p + vec2<f32>(cos(a), sin(a)) * r * (0.55 + 0.45 * f32(i % 2)));
+    }
+    return sum * 0.1;
+}
+fn snowfall(p: vec2<f32>, distance: f32, normal: vec2<f32>, ppp: f32, seam: f32) -> vec4<f32> {
+    let t = frame.env.x * param(0u);
+    let toward = normalize(vec2<f32>(param(3u), param(4u)) + vec2<f32>(0.0001, 0.0));
+    let sun = vec3<f32>(param(5u), param(6u), param(7u));
+    let half_size = max(frame.body.zw * 0.5, vec2<f32>(1.0));
+    let relative = (p - frame.body.xy - half_size) / half_size;
+    // 雪花的位置从贴着屏幕的那条边量起，岛体变高变宽时已有的雪花留在原处。
+    let anchor = vec2<f32>(half_size.x, half_size.y * 2.0 * param(8u));
+    let local = (p - frame.body.xy - anchor) / ppp;
+    let depth = max(-distance, 0.0) / ppp;
+    let middle = min(half_size.x, half_size.y) / ppp;
+    // 法线在中轴处会突变，宽光在到达中轴前收完。
+    let inward = 1.0 - smoothstep(middle * 0.15, middle * 0.92, depth);
+    let edge = exp(-depth / 6.0) * seam * inward;
+    let base = mix(vec3<f32>(0.050, 0.060, 0.088), vec3<f32>(param(10u), param(11u), param(12u)), 0.09);
+    let alpha = 1.0 - smoothstep(-0.65, 0.65, distance);
+    let plate = param(1u) < 0.5;
+
+    var color = base;
+    if (plate) {
+        let bent = snow_blur(p - normal * edge * 15.0 * ppp, 7.0 * ppp);
+        let bright = dot(bent, vec3<f32>(0.2126, 0.7152, 0.0722));
+        color = mix(bent, base, clamp(0.70 + 0.14 * smoothstep(0.3, 1.0, bright) - edge * 0.16, 0.0, 1.0));
+    }
+    let lit = max(dot(normal, toward), 0.0);
+    let back = max(-dot(normal, toward), 0.0);
+    let along = dot(relative, toward) * 0.8;
+    color += sun * seam * (lit * lit * exp(-depth / 1.5) * 0.95 + lit * exp(-depth / 15.0) * inward * 0.30
+        + back * back * exp(-depth / 1.1) * 0.32 + 0.05 * exp(-depth));
+    let glow = (along - 0.68 - 0.05 * sin(t * 0.35)) * 2.7;
+    let sheen = (along + 0.12 + 0.05 * sin(t * 0.27)) * 9.0;
+    color += sun * (0.13 * exp(-glow * glow) + 0.045 * exp(-sheen * sheen));
+
+    color = mix(color, vec3<f32>(0.86, 0.92, 1.0), 0.20 * snow_noise(local * 0.05 + t * 0.08) * exp(-depth / 26.0) * seam);
+    for (var i = 0; i < 2; i += 1) {
+        let f = f32(i);
+        let s = 30.0 + f * 22.0;
+        let q = local + vec2<f32>(sin(t * 0.5 + local.y * 0.02 + f) * 5.0, -t * (7.0 + f * 5.0));
+        let h = snow_hash3(floor(q / s) + f * 9.0);
+        let r = 0.7 + f * 0.5 + 0.5 * h.z;
+        color = mix(color, vec3<f32>(1.0), 0.42 * fall(r, r * 0.3, length(fract(q / s) * s - s * (0.2 + 0.6 * h.xy))) * smoothstep(1.0, 4.0, depth));
+    }
+    // 雪总是积在下沿。下沿贴着屏幕时轮廓在屏幕外，改从岛体底部量起。
+    let floor_depth = (frame.body.y + frame.body.w - p.y) / ppp;
+    let docked_floor = param(9u);
+    let ledge = mix(smoothstep(0.35, 0.9, normal.y), 1.0, docked_floor);
+    let settled = mix(depth, floor_depth, docked_floor);
+    let height = 1.0 + 3.0 * snow_noise(vec2<f32>(local.x * 0.06, 2.0)) + 1.0 * snow_noise(vec2<f32>(local.x * 0.2, 5.0));
+    color = mix(color, mix(vec3<f32>(0.97, 0.98, 1.0), vec3<f32>(0.70, 0.80, 0.93), clamp(settled / height, 0.0, 1.0)),
+        ledge * fall(height + 0.7, height - 0.7, settled));
+    // 细微颗粒避免暗部渐变出现色带。
+    color += (snow_hash(p + fract(t)) - 0.5) * 0.010;
+    color = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
+    let opacity = select(0.90, 1.0, plate) * alpha;
+    return vec4<f32>(color * opacity, opacity);
+}
+
 fn material(i : MaterialIn) -> vec4<f32> {
     let p = i.px;
     let distance = body_sdf_exact(p);
@@ -129,6 +213,10 @@ fn material(i : MaterialIn) -> vec4<f32> {
         body_sdf_exact(p + step_y) - body_sdf_exact(p - step_y)
     );
     let normal = gradient / max(length(gradient), 0.001);
+
+    if (param(2u) > 0.5) {
+        return snowfall(p, distance, normal, ppp, bevel_strength);
+    }
 
     // 极简横竖条使用同一条沿长边滑动的反光。
     let axis = select(uv.y, uv.x, size.x >= size.y);

@@ -330,7 +330,13 @@ impl Layered {
             }
             // 岛仔窗口紧贴在显示窗口下面：别的置顶窗口不会夹在两者之间。
             if next_visible(self.display) != Some(owner) {
-                let _ = SetWindowPos(owner, self.display, 0, 0, 0, 0, flags | SWP_NOMOVE);
+                // 主窗口已被抬高时，模糊底板也会跟上来。此时下移主窗口会把正文留在底板后面。
+                let (window, after) = if crate::taskbar_lane::above(owner, self.display) {
+                    (self.display, GetWindow(owner, GW_HWNDPREV).unwrap_or(HWND_TOPMOST))
+                } else {
+                    (owner, self.display)
+                };
+                let _ = SetWindowPos(window, after, 0, 0, 0, 0, flags | SWP_NOMOVE);
             }
         }
     }
@@ -499,6 +505,29 @@ mod tests {
             assert!(gdi1 <= gdi0 + 2 && user1 <= user0 + 2, "GDI/USER 对象随帧数增长");
             drop(layered);
             let _ = DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn restoring_blur_keeps_the_display_above_the_backdrop() {
+        unsafe {
+            let window = || CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                windows::core::w!("BUTTON"), windows::core::w!(""), WS_POPUP | WS_VISIBLE,
+                -10000, -10000, 4, 2, None, None, None, None).unwrap();
+            let owner = window();
+            let mut layered = Layered::new().unwrap();
+            assert!(layered.present(owner, [4, 2], &[255; 32]).unwrap());
+            // 主窗口被重新置顶后，恢复毛玻璃会先将底板放到主窗口正下方。
+            let backdrop = window();
+            let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+            SetWindowPos(owner, HWND_TOPMOST, 0, 0, 0, 0, flags).unwrap();
+            SetWindowPos(backdrop, owner, 0, 0, 0, 0, flags).unwrap();
+            let other = window();
+            layered.sync(owner, false);
+            let order = [next_visible(other), next_visible(layered.display()), next_visible(owner)];
+            for hwnd in [other, backdrop, owner] { DestroyWindow(hwnd).unwrap(); }
+            assert_eq!(order, [Some(layered.display()), Some(owner), Some(backdrop)],
+                "显示层应在模糊底板上方，且不盖过其他置顶窗口");
         }
     }
 

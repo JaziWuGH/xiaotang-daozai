@@ -222,25 +222,49 @@ pub fn island_origin_offset(m:Bounds, island_width:f32, scale:f32, offset:f32)->
     Some(((x as f64+shift).clamp(i32::MIN as f64,i32::MAX as f64) as i32,y))
 }
 
+/// 岛体窗口的透明画布，逻辑点。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    /// 上下停靠时用来放岛体的宽度，右侧另有通知空间。
+    pub width: f32,
+    pub height: f32,
+    /// 左右停靠时的宽和高。
+    pub side: (f32, f32),
+    /// 上下停靠时岛体中心到屏幕边的预留。
+    pub half_extent: f32,
+}
+
+impl Canvas {
+    #[cfg(test)]
+    pub fn sized(width: f32) -> Self {
+        Self { width, height: crate::app::WIN_H, side: (crate::side_dock::SIDE_W, crate::side_dock::SIDE_H), half_extent: horizontal_half_extent(width) }
+    }
+}
+
+#[cfg(test)]
 pub fn horizontal_origin(m:Bounds,dock:crate::model::Dock,scale:f32,offset:f32)->Option<(i32,i32)> {
     horizontal_origin_for_width(m,dock,scale,offset,crate::app::WIN_W)
 }
 
-pub fn horizontal_origin_for_width(
-    m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, horizontal_width: f32,
-) -> Option<(i32, i32)> {
+#[cfg(test)]
+pub fn horizontal_origin_for_width(m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, width: f32) -> Option<(i32, i32)> {
+    canvas_origin(m, dock, scale, offset, &Canvas::sized(width))
+}
+
+pub fn canvas_origin(m: Bounds, dock: crate::model::Dock, scale: f32, offset: f32, canvas: &Canvas) -> Option<(i32, i32)> {
+    let horizontal_width = canvas.width;
     let (x,y)=if horizontal_width > crate::app::WIN_W {
         if m.right<=m.left || m.bottom<=m.top || !scale.is_finite() || scale<=0.0
             || !horizontal_width.is_finite() {return None;}
         let span=(m.right as f64-m.left as f64)/2.0;
-        let half=horizontal_half_extent(horizontal_width) as f64*scale as f64;
+        let half=canvas.half_extent as f64*scale as f64;
         let offset=if offset.is_finite(){offset.clamp(-1.0,1.0)}else{0.0};
-        let x=m.left as f64+span+(span-half).max(0.0)*offset as f64-half;
+        let x=m.left as f64+span+(span-half).max(0.0)*offset as f64-horizontal_width as f64*scale as f64/2.0;
         (x.round() as i32,m.top)
     } else {
         island_origin_offset(m,crate::app::WIN_W,scale,offset)?
     };
-    let y=if dock==crate::model::Dock::Bottom {m.bottom-(crate::app::WIN_H*scale).round() as i32}else{y};
+    let y=if dock==crate::model::Dock::Bottom {m.bottom-(canvas.height*scale).round() as i32}else{y};
     Some((x,y))
 }
 

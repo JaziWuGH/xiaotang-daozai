@@ -85,6 +85,7 @@ internal sealed class Snowfall
     internal readonly Wind Wind = new Wind();
     internal readonly Snowplow Plow = new Snowplow();
     internal bool CanPlow { get { return settings.Accumulate; } }
+    internal bool HighFps { get { return settings.HighFps; } }
 
     private static readonly Color Crest = Color.FromArgb(253, 254, 255, 255);
     private static readonly Color Shade = Color.FromArgb(252, 206, 223, 242);

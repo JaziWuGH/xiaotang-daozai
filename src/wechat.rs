@@ -38,12 +38,19 @@ unsafe fn visible_wechat_window(unread:Unread,paths:&[String],check_owner:bool)-
 unsafe fn hidden_notified_main(unread:Unread,paths:&[String])->Option<HWND>{
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow,MONITOR_DEFAULTTONULL};
     let window=HWND(unread.window as *mut _);
-    if unread.pid==0 || !IsWindow(window).as_bool() || IsWindowVisible(window).as_bool()
+    if unread.source!=crate::app::Messenger::Wechat || unread.pid==0 || !IsWindow(window).as_bool() || IsWindowVisible(window).as_bool()
         || GetWindow(window,GW_OWNER).is_ok() || !matches(window,paths)
         || account_pid(window_pid(window),paths)!=unread.pid {return None;}
     let rect=window_rect(window);
     if rect.right-rect.left<300 || rect.bottom-rect.top<300 || MonitorFromWindow(window,MONITOR_DEFAULTTONULL).0.is_null(){return None;}
     wechat_main_frame(&class_name(window),GetWindowLongW(window,GWL_STYLE) as u32,GetWindowLongW(window,GWL_EXSTYLE) as u32).then_some(window)
+}
+
+unsafe fn restore_notified_main(unread:Unread,paths:&[String])->bool{
+    let Some(window)=hidden_notified_main(unread,paths) else{return false;};
+    if !ShowWindowAsync(window,SW_RESTORE).as_bool(){return false;}
+    let _=SetForegroundWindow(window);
+    true
 }
 
 pub(crate) fn open_wechat(unread:Unread,paths:&[String],allow_tray:bool,shortcut:Option<KeyCombination>)->Result<(),OpenError>{
@@ -179,6 +186,7 @@ impl TrayLog {
         self.step(format!("失败 {code}：{reason}"));
         let directory=crate::model::config_dir().join("diagnostics");
         let saved=std::fs::create_dir_all(&directory).and_then(|_|std::fs::write(directory.join("wechat-tray.log"),self.0.join("\n")+"\n")).is_ok();
+        if code=="T3" {return crate::tr!("微信托盘不可用（T3），可试「快捷键优先」", "WeChat tray unavailable (T3). Set a shortcut in Settings.").into();}
         if saved {format!("未能唤起微信（{code}），请从托盘打开；诊断已记录")} else {format!("未能唤起微信（{code}），请从托盘打开")}
     }
 }
@@ -308,7 +316,7 @@ unsafe fn reveal_taskbar(ui:&windows::Win32::UI::Accessibility::IUIAutomation,ta
 }
 
 fn overflow_button_name(name: &str) -> bool {
-    matches!(name.trim().to_ascii_lowercase().as_str(), "显示隐藏的图标" | "顯示隱藏的圖示" | "show hidden icons")
+    matches!(name.trim().to_ascii_lowercase().as_str(), "显示隐藏的图标" | "显示隐藏图标" | "顯示隱藏的圖示" | "顯示隱藏圖示" | "show hidden icons")
 }
 
 unsafe fn tray_overflow_button(ui:&windows::Win32::UI::Accessibility::IUIAutomation,taskbar:HWND,require_unique_name:bool)->Option<windows::Win32::UI::Accessibility::IUIAutomationElement>{
@@ -458,6 +466,16 @@ fn open_wechat_from_tray_impl(unread:Unread,shortcut_sent:bool)->Result<(),Strin
         let _=SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _=CoInitializeEx(None,COINIT_MULTITHREADED);
         let Some(account)=tray_account(unread.pid,&paths,&mut log) else {return Err(log.fail("T1","未找到该账号的微信托盘窗口"));};
+        // 系统可能报告了图标位置，却不向无障碍接口提供对应的按钮（#626）。
+        // 只还原本条提醒对应的隐藏主窗，仍以同一账号实际到达前台为准。
+        let missing_button=|log:&mut TrayLog,code:&str,reason:&str|{
+            if let Some(result)=finish_shortcut(log){return result;}
+            if account.pid==unread.pid && restore_notified_main(unread,&paths) {
+                wake_step("托盘按钮不可用，已请求还原提醒对应的微信主窗口");
+                return confirmed(account.pid,log);
+            }
+            Err(log.fail(code,reason))
+        };
         let Ok(ui)=CoCreateInstance::<_,IUIAutomation>(&CUIAutomation8,None,CLSCTX_INPROC_SERVER) else {return Err(log.fail("T2","无法创建系统无障碍接口"));};
         // 新系统的任务栏较复杂，800ms 可能来不及遍历完。
         if let Ok(timed)=ui.cast::<IUIAutomation2>(){let _=timed.SetConnectionTimeout(2500);let _=timed.SetTransactionTimeout(2500);}
@@ -518,7 +536,7 @@ fn open_wechat_from_tray_impl(unread:Unread,shortcut_sent:bool)->Result<(),Strin
         let overflow_open=||OVERFLOW_WINDOW_CLASSES.into_iter()
             .find_map(|class|FindWindowW(class,PCWSTR::null()).ok().filter(|h|IsWindowVisible(*h).as_bool()));
         let _interaction = TRAY_INTERACTION.lock().unwrap_or_else(|error| error.into_inner());
-        let Ok(taskbar)=FindWindowW(w!("Shell_TrayWnd"),PCWSTR::null()) else {return Err(log.fail("T3","找不到任务栏"));};
+        let Ok(taskbar)=FindWindowW(w!("Shell_TrayWnd"),PCWSTR::null()) else {return missing_button(&mut log,"T3","找不到任务栏");};
         // 任务栏自动隐藏时缩在屏幕外，无障碍树里没有托盘按钮：先让它弹出来（与鼠标移到屏幕边缘相同），
         // 微信切到前台后任务栏会自己缩回去。
         if taskbar_autohide() {
@@ -585,18 +603,11 @@ fn open_wechat_from_tray_impl(unread:Unread,shortcut_sent:bool)->Result<(),Strin
             let pressed=target.as_ref().is_some_and(invoke);
             if !pressed{
                 if overflow_open().is_some(){if let Some(button)=opened{let _=invoke(&button);}}
-                if let Some(window)=hidden_notified_main(unread,&paths) {
-                    if ShowWindowAsync(window,SW_RESTORE).as_bool() {
-                        let _=SetForegroundWindow(window);
-                        wake_step("托盘按钮不可用，已请求还原提醒对应的微信主窗口");
-                        return confirmed(account.pid,&mut log);
-                    }
-                }
-                return Err(log.fail("T1","未找到该账号的托盘按钮或主窗口，可在岛仔设置中选择微信唤起快捷键"));
+                return missing_button(&mut log,"T1","未找到该账号的托盘按钮或主窗口，可在岛仔设置中选择微信唤起快捷键");
             }
             return confirmed(account.pid,&mut log);
         };
-        let Some(icon)=tray_rect(host,id) else {return Err(log.fail("T1","系统未报告托盘图标位置"));};
+        let Some(icon)=tray_rect(host,id) else {return missing_button(&mut log,"T1","系统未报告托盘图标位置");};
         log.step(format!("图标位置：{}",show_rect(icon)));
         let was_open=overflow_open().is_some();
         if let Some(overflow)=overflow_open(){
@@ -620,7 +631,7 @@ fn open_wechat_from_tray_impl(unread:Unread,shortcut_sent:bool)->Result<(),Strin
             chevron=button;from_chevron=true;
         } else {
             // 图标可能仍报告收起时的位置；两种识别路径都通过系统折叠按钮展开后重新定位。
-            let Some(element)=tray_overflow_button(&ui,taskbar,false) else {return Err(log.fail("T3","任务栏上找不到微信托盘按钮或隐藏图标按钮"));};
+            let Some(element)=tray_overflow_button(&ui,taskbar,false) else {return missing_button(&mut log,"T3","任务栏上找不到微信托盘按钮或隐藏图标按钮");};
             log.step(format!("任务栏上未命中；折叠按钮：{}",describe_element(&element)));
             if let Some(result)=finish_shortcut(&mut log){return result;}
             if !was_open && !invoke(&element){return Err(log.fail("T5","折叠按钮无法按下"));}
@@ -1041,6 +1052,20 @@ mod tests {
         assert_eq!(hidden_notified_main(unread,&paths),Some(window));
         assert!(hidden_notified_main(Unread{pid:0,..unread},&paths).is_none());
         assert!(hidden_notified_main(unread,&[]).is_none());
+        assert!(hidden_notified_main(Unread{pid:unread.pid+1,..unread},&paths).is_none());
+        assert!(hidden_notified_main(Unread{source:crate::app::Messenger::Qq,..unread},&paths).is_none());
+        assert!(!restore_notified_main(Unread{pid:unread.pid+1,..unread},&paths));
+        assert!(!IsWindowVisible(window).as_bool());
+        assert!(restore_notified_main(unread,&paths));
+        // 模拟主窗口和测试在同一线程，需先处理异步还原消息。
+        let mut msg=MSG::default();
+        let until=Instant::now()+Duration::from_secs(1);
+        while !IsWindowVisible(window).as_bool() && Instant::now()<until {
+            if PeekMessageW(&mut msg,window,0,0,PM_REMOVE).as_bool(){DispatchMessageW(&msg);}
+            else{std::thread::sleep(Duration::from_millis(5));}
+        }
+        assert!(IsWindowVisible(window).as_bool());
+        assert!(!restore_notified_main(unread,&paths), "已显示的主窗口不能被二次切换");
         DestroyWindow(window).unwrap();
         assert!(hidden_notified_main(unread,&paths).is_none());
     }}
@@ -1229,7 +1254,7 @@ mod tests {
             let fixture=TrayFixture::new(false,&buttons);
             assert!(tray_overflow_button(&ui,fixture.window,false).is_none(),"不得点击不确定的按钮：{buttons:?}");
         }
-        for name in ["Show hidden icons","顯示隱藏的圖示"]{
+        for name in ["Show hidden icons","顯示隱藏的圖示","显示隐藏图标","顯示隱藏圖示"]{
             let fixture=TrayFixture::new(false,&[(name,true,true)]);
             assert!(tray_overflow_button(&ui,fixture.window,false).is_some(),"未识别系统语言：{name}");
         }

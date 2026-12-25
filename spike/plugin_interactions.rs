@@ -5,7 +5,7 @@ use crate::{
     paint::Card,
     plugin_canvas::{live::Hit, Kind, Node},
     plugin_canvas_ui::{LiveOptions, LiveResult},
-    plugin_status::{valid_text, StatusState},
+    plugin_status::{validate_text, StatusState},
     plugin_status_ui::{self, ClickTarget, Interaction, InteractionResponse},
 };
 use eframe::egui;
@@ -200,16 +200,14 @@ pub(super) struct ScriptNotice {
     title: String,
     body: Option<String>,
     icon: Option<String>,
+    #[serde(default, rename = "openPage")]
+    open_page: bool,
 }
 
 impl ScriptNotice {
     pub(super) fn validate(&mut self, logs: &mut Vec<String>) -> Result<()> {
-        if !valid_text(&self.id, 128) {
-            return Err(fail("notice.id 需要 1 至 128 个字符，不能只含空白或包含控制字符"));
-        }
-        if !valid_text(&self.title, 40) {
-            return Err(fail("notice.title 需要 1 至 40 个字符，不能只含空白或包含控制字符"));
-        }
+        validate_text("notice.id", &self.id, 128)?;
+        validate_text("notice.title", &self.title, 40)?;
         if self.icon.as_deref().is_some_and(|icon| crate::plugin_setting_catalog::icon_path(icon).is_none()) {
             return Err(fail("notice.icon 须使用内置画布图标名称"));
         }
@@ -257,6 +255,7 @@ pub(super) enum InteractionOutcome {
     Confirm { button: String },
     Cancel,
     Timeout,
+    Reorder { from: String, to: String },
 }
 
 struct PluginPrompt {
@@ -539,6 +538,7 @@ impl Record {
             "quota" => quota_on,
             "pages" => package.manifest.is_pinned_component()
                 && (self.source_kind().is_none() || self.source_grant().is_some()),
+            "wireless" => self.source_grant().is_some(),
             "status" => {
                 !self.status_page_disabled
                     && (!package.manifest.requires_ready_source() || self.source_grant().is_some())
@@ -781,7 +781,7 @@ impl LocalPlugins {
                 now: chrono::Utc::now(),
                 interaction_interval,
                 revision,
-                allow_action: exclusive,
+                allow_action: exclusive && !block_actions,
                 interactive: card.live,
                 pinned_elapsed: None,
             };
@@ -826,6 +826,7 @@ impl LocalPlugins {
             (InteractionResponse::default(), None)
         };
         response.canvas_animating = live.animating;
+        response.canvas_dragging = live.dragging;
         response.canvas_scroll = live.scroll_area;
         response.canvas_repaint = live.repaint_after;
         if c.live && !block_actions {
@@ -833,6 +834,16 @@ impl LocalPlugins {
             if let Some(action) = action.or_else(|| live.hit.map(ClickTarget::Canvas)) {
                 self.submit_action(ctx, id, revision, action);
                 response.gained_focus |= self.island_prompt_pending();
+            } else if let Some(order) = live.reorder.filter(|_| self.action_available(id)) {
+                let entry = self.interactions.entry_for(id).cloned();
+                self.interactions.action_repaint = Some(ctx.clone());
+                self.interactions.calls.entry(id.to_owned()).or_default().push_back(Call::Interaction {
+                    id: "reorder".into(),
+                    form: Values::new(),
+                    outcome: InteractionOutcome::Reorder { from: order.from, to: order.to },
+                    entry,
+                });
+                ctx.request_repaint();
             }
         }
         response
@@ -983,7 +994,7 @@ impl LocalPlugins {
         self.jobs.get(id).is_some_and(|job| job.settings_refresh)
     }
 
-    fn submit_action(
+    pub(super) fn submit_action(
         &mut self,
         ctx: &eframe::egui::Context,
         id: &str,
@@ -1033,6 +1044,7 @@ impl LocalPlugins {
                     Hit::Action(action) => (Some(action.as_str()), None, None),
                     Hit::Open(url) => (None, Some(url.as_str()), None),
                     Hit::Copy(text) => (None, None, Some(text.as_str())),
+                    Hit::Reorder { .. } => return false,
                 }
             }
         };
@@ -1129,6 +1141,7 @@ impl LocalPlugins {
                     markdown: notice.body.unwrap_or_default(),
                     title: Some(notice.title),
                     icon: notice.icon.as_deref().and_then(crate::plugin_setting_catalog::icon_path),
+                    open_page: notice.open_page,
                     action_label: None,
                     interaction: None,
                 }))

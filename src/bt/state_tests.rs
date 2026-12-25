@@ -33,6 +33,26 @@ fn no_identity_and_partial_mac_must_not_collapse_devices(){
 }
 
 #[test]
+fn a_phone_does_not_hide_earbuds_at_another_address_in_the_same_container() {
+    let now = Instant::now();
+    for id in ["a-phone", "z-phone"] {
+        let mut state = State::default();
+        let mut phone = endpoint(id, "AABBCCDDEE01", Some("group"));
+        phone.kind = DeviceKind::Phone;
+        let buds = endpoint("buds", "AABBCCDDEE02", Some("group"));
+        let mut service = endpoint("zz-service", "AABBCCDDEE03", Some("group"));
+        service.kind = DeviceKind::Other;
+        state.discover(vec![phone, buds.clone(), service], now);
+        assert_eq!(state.devices(now).iter().map(|d| d.kind).collect::<Vec<_>>(), [DeviceKind::Earbuds]);
+        let targets = state.targets();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].endpoint.id, "buds");
+        state.discover(vec![buds], now + Duration::from_secs(1));
+        assert_eq!(state.targets().len(), 1);
+    }
+}
+
+#[test]
 fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
     let now = Instant::now();
     let mut state = State::default();
@@ -40,9 +60,11 @@ fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
         endpoint("xiaomi-classic", "AABBCCDDEE01", None),
         endpoint("xiaomi-ble", "AABBCCDDEE02", None),
         endpoint("xiaomi-history", "AABBCCDDEE03", None),
+        endpoint("oneplus-ble", "AABBCCDDEE08", None),
     ];
-    for device in &mut phones {
-        device.name = "Xiaomi 15".into();
+    for (idx, device) in phones.iter_mut().enumerate() {
+        device.name = if idx == 3 { "一加 Ace 6T".into() } else { "Xiaomi 15".into() };
+        device.ble = idx == 1 || idx == 3;
         device.kind = super::super::device_kind(&device.name, false, None);
     }
     let mut phone = endpoint("system-phone", "AABBCCDDEE04", Some("phone"));
@@ -64,6 +86,33 @@ fn phone_records_stay_out_of_wireless_devices_and_battery_targets() {
     state.discover(vec![alias, mouse, unknown], later);
     assert_eq!(state.devices(later).len(), 2, "手机断开后的历史和同一手机的未知端点仍不显示");
     assert_eq!(state.targets().len(), 2);
+}
+
+#[test]
+fn atk_a87pro_prefers_only_fresh_windows_battery() {
+    let now = Instant::now();
+    let mut state = State::default();
+    let mut kb = endpoint("ble", "AABBCCDDEE01", None);
+    kb.ble = true;
+    kb.kind = DeviceKind::Keyboard;
+    kb.name = "ATK A87Pro".into();
+    state.discover(vec![kb], now);
+    let t = state.targets().remove(0);
+    state.ingest(sample(&t.key, t.session, BatterySource::Gatt, 51, now));
+    assert_eq!(state.devices(now)[0].battery, Some(51));
+    for (secs, percent) in [(1, 100), (3, 99), (5, 0)] {
+        let at = now + Duration::from_secs(secs);
+        state.ingest(sample(&t.key, t.session, BatterySource::Windows, percent, at));
+        let later = at + Duration::from_secs(1);
+        state.ingest(sample(&t.key, t.session, BatterySource::Gatt, 51, later));
+        let d = state.devices(later).remove(0);
+        assert_eq!(d.battery, Some(percent));
+        assert_eq!(d.reading.unwrap().source, BatterySource::Windows);
+    }
+    let expired = now + FRESH_FOR + Duration::from_secs(6);
+    let d = state.devices(expired).remove(0);
+    assert_eq!(d.battery, Some(51));
+    assert_eq!(d.reading.unwrap().source, BatterySource::Gatt);
 }
 
 #[test]

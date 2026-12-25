@@ -111,7 +111,7 @@ impl App {
             }
             Focus::Task(index) => {
                 self.todo_first = if index < self.todos.items.len() {
-                    self.todos.display_order(&self.today).iter().position(|&i| i == index).unwrap_or(0)
+                    self.todo_order(&self.today).iter().position(|&i| i == index).unwrap_or(0)
                 } else {
                     index
                 };

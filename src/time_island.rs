@@ -79,11 +79,11 @@ fn local_time(at: i64) -> DateTime<Local> {
     Local.timestamp_opt(at, 0).single().unwrap_or_else(Local::now)
 }
 
-// 指针离开刻度带时恢复系统样式，按住鼠标也不例外。
+// 从刻度带按下后只跟随横向位置，松开时恢复系统指针。
 fn scrub_cursor(c: &Card, pos: egui::Pos2, held: bool, night: f32) {
     c.ui.ctx().set_cursor_icon(egui::CursorIcon::None);
     let p = c.to_local(pos);
-    let c = &c.shifted(p.x, Y);
+    let c = &c.shifted(p.x.clamp(LEFT, LEFT + SPAN), Y);
     let radius = if held { 12. } else { 15. };
     let tint = paint::mix(SUN_LIGHT, MOON, night);
     c.fill(
@@ -172,10 +172,10 @@ impl App {
         }
         state.step_origin = first;
         let drag = c.hit_drag(LEFT - 4., Y - 7., SPAN + 8., 14., "island-timeline");
-        let (pointer, origin) = c.ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin()));
+        let (pointer, origin) = c.ui.input(|i| (i.pointer.hover_pos(), i.pointer.press_origin().filter(|_| i.pointer.primary_down())));
         let held = drag.is_pointer_button_down_on() && origin.is_some_and(|pos| drag.rect.contains(pos));
         let on_track = pointer.filter(|&pos| {
-            visible && c.live && drag.rect.contains(pos) && (drag.hovered() || held || drag.clicked())
+            visible && c.live && (held || drag.rect.contains(pos) && (drag.hovered() || drag.clicked()))
         });
         let mut next = on_track
             .filter(|_| held || drag.clicked())

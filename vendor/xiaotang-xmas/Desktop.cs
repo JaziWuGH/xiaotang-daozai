@@ -276,6 +276,11 @@ internal sealed class DesktopWindows : IDisposable
             snapshot.Kind = (style & 8) != 0 || taskbarMenu ? WindowKind.FloatingMenu : WindowKind.Menu;
             return true;
         }
+        // 岛仔的置顶工具窗包含大片透明画布，不能用整窗矩形裁掉背后的雪。
+        // 输入时只会去掉 NOACTIVATE，普通设置窗仍参与遮挡。
+        const long topmostTool = 0x00000008L | 0x00000080L;
+        if (islandProcess != 0 && owner == islandProcess && (style & topmostTool) == topmostTool)
+            return false;
         if ((style & layered) != 0 && ((style & transparent) != 0 || (style & toolAndNoActivate) == toolAndNoActivate))
             return false;
         if (owner != islandProcess && (style & 0x08000080L) == 0 && bounds.Width >= 100 && bounds.Height >= 60
@@ -374,6 +379,7 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     private double fullscreenUntil;
     private double lastWindowDraw;
     private int refreshRate, highRateDivisor = 1;
+    private long overloadedSince;
     private FrameCadence cadence;
 
     internal ScreenLayer(Screen screen, float groundSnowDepth)
@@ -411,14 +417,24 @@ internal sealed class ScreenLayer : NativeWindow, IDisposable
     internal long FrameDeadline(long now, bool highRate, double averageWork)
     {
         int lowRateDivisor = (int)Math.Ceiling(refreshRate / 30d);
-        if (!highRate) return cadence.Deadline(now, refreshRate / (double)lowRateDivisor);
+        if (!highRate)
+        {
+            overloadedSince = 0;
+            highRateDivisor = 1;
+            return cadence.Deadline(now, refreshRate / (double)lowRateDivisor);
+        }
 
-        // 帧耗时接近刷新周期时留出余量，负载明显回落再升帧。
+        // 仅持续超出当前帧预算时降档，避免一次底景重绘使刷新率长时间减半。
         double load = averageWork * refreshRate / Stopwatch.Frequency;
         highRateDivisor = Math.Min(highRateDivisor, lowRateDivisor);
-        if (load > .92 * highRateDivisor)
+        if (load <= highRateDivisor) overloadedSince = 0;
+        else if (overloadedSince == 0) overloadedSince = now;
+        else if (now - overloadedSince >= Stopwatch.Frequency / 5)
+        {
             highRateDivisor = Math.Min(lowRateDivisor, (int)Math.Ceiling(load / .9));
-        else if (highRateDivisor > 1 && load < .68 * (highRateDivisor - 1))
+            overloadedSince = 0;
+        }
+        if (highRateDivisor > 1 && load < .68 * (highRateDivisor - 1))
             highRateDivisor = Math.Max(1, (int)Math.Ceiling(load / .68));
         return cadence.Deadline(now, refreshRate / (double)highRateDivisor);
     }

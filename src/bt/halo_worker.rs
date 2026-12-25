@@ -78,12 +78,24 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    fn is_recent_sample(&self, now: Instant) -> bool {
+    pub(super) fn fresh_for(&self) -> Duration {
+        // 键盘仅在输入后采集。耳机静默五分钟才查询，再留一轮宿主轮询的余量。
+        if self.level.is_none() {
+            return super::FRESH_FOR;
+        }
+        match (self.vid, self.pid, self.kind.as_str()) {
+            (0x3837, 0x3033, "keyboard") if self.name == "MCHOSE K99 V3" => Duration::from_secs(900),
+            (0x1532, 0x0577 | 0x057A, "headset") => Duration::from_secs(390),
+            _ => super::FRESH_FOR,
+        }
+    }
+
+    pub(super) fn is_recent_sample(&self, now: Instant) -> bool {
         // 组件确认型号时也会给出采样时间，设备可能没有电量或充电状态。
         self.online != Some(false)
             && self
                 .sampled_at
-                .is_some_and(|at| now.saturating_duration_since(at) <= super::FRESH_FOR)
+                .is_some_and(|at| now.saturating_duration_since(at) <= self.fresh_for())
     }
 }
 
@@ -93,9 +105,29 @@ pub(super) struct Snapshot {
     pub devices: Vec<Reading>,
 }
 
+impl Snapshot {
+    fn next_poll(&self, targets: &Targets, match_started: Option<Instant>) -> Instant {
+        // 组件在按键或设备唤醒后能自行采样，但要等本体下一次请求才会返回读数。
+        if let Some(start) = match_started {
+            let end = start + super::MATCH_WINDOW;
+            if self.observed < end && targets.receivers.iter().any(|receiver| {
+                !self.devices.iter().any(|r| {
+                    r.usb_instance.as_deref() == Some(receiver.usb_instance.as_str())
+                        && r.level.is_some() && r.online != Some(false)
+                        && r.sampled_at.is_some_and(|at| at >= start)
+                })
+            }) {
+                return (self.observed + Duration::from_secs(3)).min(end);
+            }
+        }
+        self.observed + POLL_INTERVAL
+    }
+}
+
 #[derive(Default)]
 struct State {
     stopped: bool,
+    match_started: Option<Instant>,
     targets: Option<Arc<Targets>>,
     latest: Option<Arc<Snapshot>>,
 }
@@ -142,6 +174,22 @@ impl Shared {
                 .devices
                 .retain(|reading| reading.is_recent_sample(snapshot.observed));
             if let Some(previous) = &state.latest {
+                // 只确认型号的回包不能清空有效电量，也不能延长旧读数的有效期。
+                for reading in &mut snapshot.devices {
+                    if reading.level.is_some() || reading.charging.is_some() {
+                        continue;
+                    }
+                    if let Some(last) = previous.devices.iter().find(|last| {
+                        last.level.is_some()
+                            && last.usb_instance == reading.usb_instance
+                            && last.key == reading.key
+                            && last.kind == reading.kind
+                            && last.name == reading.name
+                            && last.is_recent_sample(snapshot.observed)
+                    }) {
+                        *reading = last.clone();
+                    }
+                }
                 let current: BTreeSet<_> = snapshot
                     .devices
                     .iter()
@@ -218,7 +266,21 @@ impl Worker {
             })
         });
         state.latest = None;
+        state.match_started = None;
         self.shared.changed.notify_all();
+    }
+
+    /// 让轮询线程提前读取，保留上次快照，避免重扫时岛上电量闪空。
+    pub(super) fn refresh(&self, start: Instant) {
+        let mut state = self.shared.state();
+        if let Some(targets) = &state.targets {
+            state.targets = Some(Arc::new(Targets {
+                generation: targets.generation,
+                receivers: targets.receivers.clone(),
+            }));
+            state.match_started = Some(start);
+            self.shared.changed.notify_all();
+        }
     }
 
     pub(super) fn snapshot(&self, now: Instant) -> Option<Arc<Snapshot>> {
@@ -234,7 +296,7 @@ impl Drop for Worker {
     }
 }
 
-fn valid_receiver(receiver: &Receiver) -> bool {
+pub(super) fn valid_receiver(receiver: &Receiver) -> bool {
     let hardware = format!(r"USB\VID_{:04X}&PID_{:04X}\", receiver.vid, receiver.pid);
     let Some(instance) = receiver.usb_instance.strip_prefix(&hardware) else {
         return false;
@@ -342,7 +404,7 @@ fn validate_reply(
             reading.sampled_at = match reading.age_ms {
                 Some(age) => {
                     let age = Duration::from_millis(age);
-                    (age <= super::FRESH_FOR)
+                    (age <= reading.fresh_for())
                         .then(|| observed.checked_sub(age))
                         .flatten()
                 }
@@ -504,6 +566,7 @@ fn exchange(
             shared.wait(state, CHECK.min(next_poll - started));
             continue;
         }
+        let match_started = state.match_started;
         drop(state);
         tx.try_send((id, targets.clone()))
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -511,13 +574,11 @@ fn exchange(
             return Err(invalid_response());
         };
         let observed = Instant::now();
-        shared.publish(
-            &targets,
-            validate_reply(reply, id, &targets, started, observed)?,
-        );
+        let snapshot = validate_reply(reply, id, &targets, started, observed)?;
+        next_poll = snapshot.next_poll(&targets, match_started);
+        shared.publish(&targets, snapshot);
         previous = Some(targets);
         id += 1;
-        next_poll = observed + POLL_INTERVAL;
     }
 }
 
@@ -783,6 +844,64 @@ mod tests {
     }
 
     #[test]
+    fn halo_slow_receivers_keep_real_samples_until_their_own_deadline() {
+        let start = Instant::now();
+        for (vid, pid, kind, name, seconds) in [
+            (0x3837, 0x3033, "keyboard", "MCHOSE K99 V3", 900),
+            (0x1532, 0x0577, "headset", "Razer BlackShark V3 Pro", 390),
+            (0x1532, 0x057A, "headset", "Razer BlackShark V3", 390),
+            (0x1532, 0x00E6, "mouse", "Razer Viper V4 Pro", 180),
+            (0x3837, 0x3033, "keyboard", "迈从 G75 V2", 180),
+        ] {
+            let instance = format!(r"USB\VID_{vid:04X}&PID_{pid:04X}\RADIO");
+            let targets = Targets {
+                generation: 1,
+                receivers: vec![Receiver { vid, pid, usb_instance: instance.clone() }],
+            };
+            for age in [seconds, seconds + 1] {
+                let now = start + Duration::from_secs(age);
+                let sample = json!({
+                    "key":"radio", "name":name, "kind":kind, "level":83,
+                    "charging":false, "online":true, "vid":vid, "pid":pid,
+                    "usb_instance":instance, "fresh":true, "age_ms":age * 1000
+                });
+                let snapshot = validate_reply(reply(vec![sample]), 4, &targets, now, now).unwrap();
+                let reading = &snapshot.devices[0];
+                assert_eq!(reading.sampled_at, (age == seconds).then_some(start));
+                assert_eq!(reading.is_recent_sample(now), age == seconds);
+            }
+        }
+    }
+
+    #[test]
+    fn smart_match_collects_late_levels_for_each_receiver_then_resumes_normal_polls() {
+        let start = Instant::now();
+        let targets = Targets { generation: 1, receivers: vec![receiver(FIRST), receiver(SECOND)] };
+        let mouse = reading(Some(FIRST), true, Some(0));
+        let poll = |at, devices| validate_reply(reply(devices), 4, &targets, at, at).unwrap();
+        let first = poll(start, vec![mouse.clone()]);
+        assert_eq!(first.next_poll(&targets, None), start + POLL_INTERVAL);
+        let retry = first.next_poll(&targets, Some(start));
+        assert!(retry > start && retry < start + super::super::MATCH_WINDOW);
+        for kind in ["keyboard", "headset", "mouse", "gamepad"] {
+            let mut late = reading(Some(SECOND), true, Some(0));
+            late["kind"] = json!(kind);
+            late["level"] = Value::Null;
+            let identity = poll(retry, vec![mouse.clone(), late.clone()]);
+            let next = identity.next_poll(&targets, Some(start));
+            assert!(next > retry && next < start + super::super::MATCH_WINDOW);
+            late["level"] = json!(83);
+            let ready = poll(next, vec![mouse.clone(), late.clone()]);
+            assert_eq!(ready.next_poll(&targets, Some(start)), next + POLL_INTERVAL);
+            late["age_ms"] = json!(60_000);
+            let cached = poll(next, vec![mouse.clone(), late]);
+            assert!(cached.next_poll(&targets, Some(start)) <= start + super::super::MATCH_WINDOW);
+        }
+        let end = start + super::super::MATCH_WINDOW;
+        assert_eq!(poll(end, vec![]).next_poll(&targets, Some(start)), end + POLL_INTERVAL);
+    }
+
+    #[test]
     fn halo_publishes_verified_receiver_identity_without_a_battery_value() {
         let worker = Worker { shared: Arc::new(Shared::default()), thread: None };
         let instance = r"USB\VID_05AC&PID_024F\ZH980-RADIO";
@@ -803,6 +922,68 @@ mod tests {
         assert_eq!(snapshot.devices[0].name, "佐赫 ZH980");
         assert_eq!(snapshot.devices[0].level, None);
         assert_eq!(snapshot.devices[0].charging, None);
+    }
+
+    #[test]
+    fn halo_identity_only_does_not_erase_or_redate_battery() {
+        let worker = Worker { shared: Arc::new(Shared::default()), thread: None };
+        let instance = r"USB\VID_1532&PID_00D7\BASILISK";
+        worker.set_targets(1, vec![Receiver {
+            vid: 0x1532, pid: 0x00D7, usb_instance: instance.into(),
+        }]);
+        let targets = worker.shared.state().targets.as_ref().unwrap().clone();
+        let start = Instant::now();
+        let publish = |at, level: Option<u8>| {
+            let report = json!({
+                "key":"razer:00d7:test", "name":"Razer Basilisk V3 Pro 35K Phantom Green", "kind":"mouse",
+                "level":level, "charging":null, "online":true,
+                "vid":0x1532, "pid":0x00D7, "usb_instance":instance, "fresh":true, "age_ms":0
+            });
+            let snapshot = validate_reply(reply(vec![report]), 4, &targets, at, at).unwrap();
+            worker.shared.publish(&targets, snapshot);
+            worker.snapshot(at).unwrap()
+        };
+        publish(start, Some(67));
+        for seconds in [60, 120] {
+            let snapshot = publish(start + Duration::from_secs(seconds), None);
+            assert_eq!(snapshot.devices.len(), 1);
+            assert_eq!(snapshot.devices[0].level, Some(67));
+            assert_eq!(snapshot.devices[0].sampled_at, Some(start));
+        }
+        let late = start + super::super::FRESH_FOR + Duration::from_secs(1);
+        let expired = publish(late, None);
+        assert_eq!(expired.devices[0].level, None);
+        assert_eq!(expired.devices[0].kind, "mouse");
+        assert_eq!(publish(late, Some(0)).devices[0].level, Some(0));
+    }
+
+    #[test]
+    fn halo_identity_must_match_before_reusing_a_level() {
+        let worker = Worker { shared: Arc::new(Shared::default()), thread: None };
+        worker.set_targets(1, vec![receiver(FIRST), receiver(SECOND)]);
+        let targets = worker.shared.state().targets.as_ref().unwrap().clone();
+        let now = Instant::now();
+        let publish = |rows| {
+            let snapshot = validate_reply(reply(rows), 4, &targets, now, now).unwrap();
+            worker.shared.publish(&targets, snapshot);
+        };
+        let mut identity = reading(Some(FIRST), true, None);
+        identity["level"] = Value::Null;
+        for (field, value) in [
+            ("usb_instance", json!(SECOND)), ("key", json!("mouse2")),
+            ("name", json!("另一只鼠标")), ("kind", json!("keyboard")), ("charging", json!(true)),
+        ] {
+            publish(vec![reading(Some(FIRST), true, None)]);
+            let mut report = identity.clone();
+            report[field] = value;
+            publish(vec![report]);
+            let snapshot = worker.snapshot(now).unwrap();
+            let first = &snapshot.devices[0];
+            assert_eq!(first.level, None, "{field}");
+            if field == "charging" {
+                assert_eq!(first.charging, Some(true));
+            }
+        }
     }
 
     #[test]

@@ -526,7 +526,7 @@ impl LocalPlugins {
         let record = if let Some(record) = self.records.get(id) {
             record.clone()
         } else {
-            if self.path(id).exists() && !self.invalid.contains(id) {
+            if self.unreadable_record(id) {
                 return Err(fail("已有无法读取的插件记录"));
             }
             Record {

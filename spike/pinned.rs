@@ -639,6 +639,7 @@ impl PinnedDisplay {
 #[derive(Default)]
 pub(super) struct PinnedState {
     pub(super) order: Vec<String>,
+    order_unreadable: bool,
     pub(super) output: BTreeMap<String, Pinned>,
     started: BTreeMap<String, Instant>,
     reserve_width: Option<(f32, f32)>,
@@ -656,20 +657,24 @@ impl PinnedState {
     }
 
     pub(super) fn open(dir: &Path) -> Self {
-        let order = super::bounded(&dir.join(ORDER_FILE), ORDER_LIMIT)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
-            .unwrap_or_default();
+        let mut state = Self { order_unreadable: true, ..Self::default() };
+        let _ = state.ensure_order(dir);
+        state
+    }
+
+    pub(super) fn ensure_order(&mut self, dir: &Path) -> Result<()> {
+        if !self.order_unreadable { return Ok(()); }
+        let order: Vec<String> = super::read_preference(&dir.join(ORDER_FILE), ORDER_LIMIT)?;
         let mut clean = Vec::new();
         for id in order.into_iter().filter(|id| valid_id(id)) {
             if !clean.contains(&id) {
                 clean.push(id);
             }
         }
-        Self {
-            order: clean,
-            ..Self::default()
-        }
+        self.order = clean;
+        self.order_unreadable = false;
+        self.reserve_width = None;
+        Ok(())
     }
 
     pub(super) fn save(&mut self, dir: &Path, order: Vec<String>) -> Result<()> {
@@ -677,7 +682,7 @@ impl PinnedState {
         if encoded.len() as u64 > ORDER_LIMIT {
             return Err(fail("岛上常驻顺序文件超出大小限制"));
         }
-        crate::model::atomic_write(&dir.join(ORDER_FILE), &encoded)?;
+        crate::model::atomic_write(&dir.join(ORDER_FILE), &encoded).map_err(|e| super::plugin_file_error(&e))?;
         self.order = order;
         self.reserve_width = None;
         Ok(())
@@ -795,6 +800,7 @@ impl LocalPlugins {
     }
 
     pub(super) fn set_pinned(&mut self, id: &str, enabled: bool) -> Result<()> {
+        self.pinned.ensure_order(&self.dir)?;
         let mut order = self.pinned.order.clone();
         if enabled {
             if self.pinned_name(id).is_none() {
@@ -815,7 +821,7 @@ impl LocalPlugins {
 
     pub(super) fn restore_pins(&mut self) {
         let mut order = self.pinned.order.clone();
-        order.retain(|id| self.pinned_name(id).is_some());
+        order.retain(|id| self.pinned_name(id).is_some() || self.unreadable_record(id));
         if order != self.pinned.order {
             if let Err(error) = self.pinned.save(&self.dir, order.clone()) {
                 self.notice = error.to_string();
@@ -1521,6 +1527,28 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn locked_plugin_keeps_its_pinned_position_across_restarts() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new()?;
+        let dir = fixture.0.join("records");
+        let mut host = LocalPlugins::open(dir.clone());
+        for id in ["pinned.one", "pinned.two", "pinned.three"] {
+            fixture.install(&mut host, id)?;
+            host.set_pinned(id, true)?;
+        }
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(host.path("pinned.two"))?;
+        let mut reopened = LocalPlugins::open(dir.clone());
+        assert_eq!(reopened.pinned_items().map(|(id, _)| id).collect::<Vec<_>>(), ["pinned.one", "pinned.three"]);
+        reopened.uninstall("pinned.one", false)?;
+        drop(lock);
+        assert_eq!(LocalPlugins::open(dir.clone()).pinned.order, ["pinned.two", "pinned.three"]);
+        fs::remove_file(host.path("pinned.two"))?;
+        assert_eq!(LocalPlugins::open(dir).pinned.order, ["pinned.three"]);
+        Ok(())
+    }
+
     #[test]
     fn pinned_preferences_keep_all_five_plugins_across_restarts() -> Result<()> {
         let fixture = Fixture::new()?;
@@ -1552,6 +1580,25 @@ mod tests {
         plugins.enable("pinned.one", false)?;
         assert!(plugins.pinned_displays(false).0.is_empty());
         assert_eq!(plugins.pinned.order, ["pinned.five", "pinned.two", "pinned.three", "pinned.one"]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_pin_list_is_read_again_before_adding_a_plugin() -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new()?;
+        let dir = fixture.0.join("records");
+        let mut host = LocalPlugins::open(dir.clone());
+        fixture.install(&mut host, "pinned.one")?;
+        fixture.install(&mut host, "pinned.two")?;
+        host.set_pinned("pinned.one", true)?;
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join(ORDER_FILE))?;
+        let mut reopened = LocalPlugins::open(dir.clone());
+        assert!(reopened.set_pinned("pinned.two", true).unwrap_err().to_string().contains("占用"));
+        drop(lock);
+        reopened.set_pinned("pinned.two", true)?;
+        assert_eq!(LocalPlugins::open(dir).pinned.order, ["pinned.one", "pinned.two"]);
         Ok(())
     }
 
