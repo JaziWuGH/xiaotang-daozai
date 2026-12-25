@@ -1152,6 +1152,9 @@ pub struct App {
     /// 横向滑动的累计位移。正值是下一页（手指向左），负值是上一页（手指向右）。
     swipe_delta: f32,
     swipe_at: f64,
+    /// 触摸采样翻页的时刻；原生手势稍后在同一笔里报 NextPage/PrevPage 时据此去重。
+    touch_swipe_page_at: f64,
+    touch_native_page_at: f64,
     /// 触摸屏上的主接触点。第二根手指只计数，避免和触控板双指滚轮各翻一次。
     touch_primary: Option<(egui::TouchId, Pos2)>,
     touch_extra: u32,
@@ -1502,6 +1505,8 @@ impl App {
             wheel_page_at: -1.0,
             swipe_delta: 0.0,
             swipe_at: -1.0,
+            touch_swipe_page_at: -10.0,
+            touch_native_page_at: -10.0,
             touch_primary: None,
             touch_extra: 0,
             touch_moved: false,
@@ -2531,12 +2536,17 @@ impl App {
                 crate::touch::Gesture::Press(..)|crate::touch::Gesture::Tap(..)|crate::touch::Gesture::NativeTap => {}
                 crate::touch::Gesture::Collapse => {
                     // 上滑只负责收回展开的岛仔；收起状态不再用任何滑动展开。
+                    // 同一笔触摸里触点采样已经翻过页，原生手势不再顺手收回。
+                    if self.t-self.touch_swipe_page_at < 0.6 {continue;}
                     if self.open && !self.touch_opened_here { self.touch_collapse_here(); }
                 }
                 crate::touch::Gesture::NextPage|crate::touch::Gesture::PrevPage => {
                     // 编辑中不翻页，避免滑动手势打断正在输入的内容。
                     if !self.open || self.is_editing() || self.reveal<=0.9 {continue;}
+                    // 同一笔触摸里 egui 触点采样已经翻过页，原生手势不再重复翻。
+                    if self.t-self.touch_swipe_page_at < 0.6 {continue;}
                     self.wheel_delta=0.0;
+                    self.touch_native_page_at=self.t;
                     self.navigate_page(matches!(gesture,crate::touch::Gesture::NextPage));
                 }
             }
@@ -2878,6 +2888,7 @@ impl App {
             if self.t-self.wheel_page_at>=0.20 {
                 self.navigate_page(next);
                 self.wheel_page_at=self.t;
+                self.touch_swipe_page_at=self.t;
             }
             ctx.input_mut(|i|{i.raw_scroll_delta=Vec2::ZERO;i.smooth_scroll_delta=Vec2::ZERO;});
         }
@@ -2899,7 +2910,7 @@ impl App {
                 egui::TouchPhase::Start => {
                     let same = self.touch_primary.as_ref().is_some_and(|(pid, _)| *pid == id);
                     if self.touch_primary.is_none() || same {
-                        if self.touch_primary.is_none() { self.touch_moved = false; }
+                        if self.touch_primary.is_none() { self.touch_moved = false; self.touch_native_page_at = -10.0; }
                         self.touch_primary = Some((id, pos));
                     } else {
                         self.touch_extra = self.touch_extra.saturating_add(1);
@@ -2983,6 +2994,7 @@ impl App {
         if !scrolled && !content_scrolls && !self.todo_choosing && self.t-self.wheel_page_at>=0.08 {
             self.navigate_page(next);
             self.wheel_page_at=self.t;
+            self.touch_swipe_page_at=self.t;
         }
         ctx.input_mut(|i|{i.raw_scroll_delta=Vec2::ZERO;i.smooth_scroll_delta=Vec2::ZERO;});
     }
@@ -4077,6 +4089,19 @@ impl App {
                         }
                     }
                 }
+            } else if !touch_samples.is_empty() && self.t-self.touch_native_page_at>=0.6 {
+                for (pos, delta) in touch_samples {
+                    // 用这一截位移的起点做列表命中。滚轮的光标不动；手指会走出列表，
+                    // 起点仍在列表里就该滚列表，而不是因为落到顶栏就改翻页。
+                    let cursor = (pos - delta) - (self.content_origin(win) + offset).to_vec2();
+                    if delta.x.abs() > delta.y.abs() {
+                        // 点坐标跟着手指走，和取反后的 WM_MOUSEHWHEEL 符号相反。
+                        self.consume_horizontal_swipe(-delta.x, &ctx);
+                    } else {
+                        self.swipe_delta = 0.0;
+                        self.consume_vertical_wheel(delta.y, cursor, env, &ctx);
+                    }
+                }
             }
             // 松手丢掉没过线的余量，轻点或下一次滑动不会把上一笔的抖动加进去。
             if touch_lifted && scroll_raw == Vec2::ZERO {
@@ -4829,10 +4854,15 @@ impl App {
 
     fn hit_rect(&self, cx: f32, anchor: VAnchor, p: f32) -> Rect {
         let r=self.hit_rect_base(cx,anchor,p);
-        // 收起时一直延伸到屏幕边，把光标推到屏幕最边缘也要能唤出岛；展开后让出任务栏上的按钮。
-        if self.pill() && !self.open {
-            let gap=self.side_gap();
-            if anchor.bottom {Rect::from_min_max(r.min,Pos2::new(r.right(),r.bottom()+gap))}
+        // 胶囊离屏幕边缘有一段空隙：把光标推到屏幕最边缘也要能唤出岛。
+        // 展开后仍要覆盖停靠边的空隙（否则光标停在边缘会把面板收起），
+        // 但任务栏停靠时让出任务栏上的按钮，不能盖住任务栏。
+        if self.pill() {
+            let gap=if self.open {
+                if self.taskbar_lane.is_some() {0.0} else {PILL_GAP}
+            } else {self.side_gap()};
+            if gap<=0.0 {r}
+            else if anchor.bottom {Rect::from_min_max(r.min,Pos2::new(r.right(),r.bottom()+gap))}
             else {Rect::from_min_max(Pos2::new(r.left(),r.top()-gap),r.max)}
         } else {r}
     }

@@ -2176,8 +2176,6 @@ fn issue_quick_keeps_tall_side_panels_inside_the_monitor() {
 }
 
 #[test]
-// 任务栏停靠时通知横幅的窗口区域没有跟着横幅扩大（本定制沿用 VAnchor 区域计算），暂按已知差异跳过。
-#[ignore = "任务栏通知横幅的窗口裁剪待修"]
 fn every_notice_opens_above_the_taskbar_even_while_lyrics_play() {
     use crate::{display_layout::Bounds,extras::{Alert,AlertSource},taskbar_lane::Slot};
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());

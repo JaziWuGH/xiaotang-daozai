@@ -1296,7 +1296,7 @@ fn settings_search_term_matrix_reports_real_candidate_order() {
             ("喝水目标", &[("每日目标", Some("专注与健康"))]),
             ("天气预报", &[("天气", None)]),
             ("12 小时制", &[("时间制式", Some("通用"))]),
-            ("时钟", &[("时间制式", Some("通用"))]),
+            ("时钟", &[("时间", None), ("时间制式", Some("通用"))]),
             ("农历", &[("日期常驻", Some("通用"))]),
             ("截图隐藏", &[("在截图和录屏中隐藏岛仔", Some("通用"))]),
             ("隐藏截图", &[("在截图和录屏中隐藏岛仔", Some("通用"))]),
@@ -1436,7 +1436,6 @@ fn settings_search_locates_new_rows_without_changing_settings_or_running_actions
             (crate::tr!("企业微信", "WeCom"), Target::WeCom, 6),
             (crate::tr!("QQ 与其他应用", "QQ and Other Apps"), Target::QqApps, 6),
             (crate::tr!("检查间隔", "Check Interval"), Target::MailCheckInterval, 7),
-            (crate::tr!("自动更新", "Automatic updates"), Target::AutomaticUpdates, 9),
             (crate::tr!("检查更新", "Check for updates"), Target::CheckUpdates, 9),
         ];
         for (label, target, tab) in cases {

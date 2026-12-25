@@ -1458,12 +1458,20 @@ mod tests {
             drop(data);
             if initialized {OleUninitialize();}
         }
+        // 壳层数据对象和 temp_dir() 可能一边是 8.3 短名（如 ADMINI~1）一边是长名，按最终长路径比较。
+        let norm=|p:&std::path::Path| {
+            let full=std::fs::canonicalize(p).unwrap_or_else(|_|p.to_path_buf());
+            let text=full.to_string_lossy().into_owned();
+            text.strip_prefix(r"\\?\").map(str::to_owned).unwrap_or(text)
+        };
+        let got:Vec<_>=files.iter().map(|p|norm(p)).collect();
+        let want:Vec<_>=paths.iter().map(|p|norm(p)).collect();
         for p in &paths {
             std::fs::remove_file(p).unwrap();
             std::fs::remove_dir(p.parent().unwrap()).unwrap();
         }
         std::fs::remove_dir(root).unwrap();
-        assert_eq!(files,paths);
+        assert_eq!(got,want);
     }
 
     #[test]

@@ -2362,7 +2362,6 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::MeetingLead, ("会议提前", "Alert Lead"), ("会议提醒", "Meeting alert")),
         ],
         9 => &[
-            (Target::AutomaticUpdates, ("自动更新", "Automatic updates"), ("自动升级", "Auto update")),
             (Target::CheckUpdates, ("检查更新", "Check for updates"), ("手动检查更新", "Manual update check")),
         ],
         12 => &[
@@ -4875,7 +4874,7 @@ impl App {
                         settings_label(ui,crate::tr!("岛仔 Daozai", "Daozai"));
                         settings_card(ui,|ui|{
                             ui.spacing_mut().item_spacing.y=5.0;
-                            settings_search_focus::row_for(ui, &[Target::AutomaticUpdates, Target::CheckUpdates], |ui| ui.horizontal(|ui|{
+                            settings_search_focus::row_for(ui, &[Target::CheckUpdates], |ui| ui.horizontal(|ui|{
                                 ui.label(egui::RichText::new(crate::tr!("版本 {}", "Version {}";env!("CARGO_PKG_VERSION"))).size(13.0));
                                 ui.add_space(8.0);
                                 // 定制版不提供自动更新：内置升级指向官方仓库，开启后会把定制版换成官方版。
