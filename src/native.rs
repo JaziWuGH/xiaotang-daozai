@@ -164,7 +164,18 @@ fn held_after_key_event(key: MousePassthroughKey, code: u32, down: bool, is_down
     else { None }
 }
 
-pub(crate) fn click_through_key_changed(code: u32, down: bool) {
+const WM_PASSTHROUGH_KEY:u32=WM_APP+0x352;
+static PASSTHROUGH_WINDOW:AtomicUsize=AtomicUsize::new(0);
+
+pub(crate) fn post_click_through_key(code:u32,down:bool){
+    if !matches!(code,0x10..=0x12 | 0xa0..=0xa5 | 0x70..=0x7b){return;}
+    let hwnd=HWND(PASSTHROUGH_WINDOW.load(Ordering::Acquire) as *mut _);
+    if !hwnd.0.is_null(){
+        unsafe{let _=PostMessageW(hwnd,WM_PASSTHROUGH_KEY,WPARAM(code as usize),LPARAM(down as isize));}
+    }
+}
+
+fn click_through_key_changed(code: u32, down: bool) {
     let Some(key) = CLICK_THROUGH_HOLD.get().key else { return; };
     if let Some(held) = held_after_key_event(key, code, down, |key| unsafe { GetAsyncKeyState(i32::from(key)) < 0 }) {
         update_click_through_key(held);
@@ -175,6 +186,7 @@ pub fn set_mouse_passthrough_key(key: Option<MousePassthroughKey>) {
     let hold = CLICK_THROUGH_HOLD.get();
     if hold.key == key { return; }
     CLICK_THROUGH_HOLD.set(ClickThroughHold { key, ..hold });
+    PASSTHROUGH_WINDOW.store(if key.is_some(){hold.hwnd.0 as usize}else{0},Ordering::Release);
     update_click_through_key(false);
 }
 
@@ -677,6 +689,10 @@ unsafe extern "system" fn subclass(
     _id: usize,
     _data: usize,
 ) -> LRESULT {
+    if msg==WM_PASSTHROUGH_KEY && CLICK_THROUGH_HOLD.get().hwnd==hwnd {
+        click_through_key_changed(wp.0 as u32,lp.0!=0);
+        return LRESULT(0);
+    }
     let bound = |slot: &'static HotkeySlot| msg == WM_HOTKEY && slot.get().is_some_and(|(owner, id, _)| owner == hwnd && wp.0 == id as usize);
     let pressed: Option<&'static HotkeyFlag> = if bound(&ISLAND_HOTKEY) { Some(&ISLAND_HOTKEY_PRESSED) } else if bound(&OFFICE_HOTKEY) { Some(&OFFICE_HOTKEY_PRESSED) } else { None };
     if let Some(pressed) = pressed {
@@ -904,7 +920,6 @@ struct Crop {
     canvas_changed: bool,
     gl: Option<Arc<eframe::glow::Context>>,
     front_ready: bool,
-    front_pixels: Vec<u8>,
     bridge: Option<crate::layered::Layered>,
     bridge_visible: bool,
     growing_since: Option<Instant>,
@@ -1340,12 +1355,14 @@ impl Window {
             return false;
         }
         let start=Instant::now();
-        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut self.crop.front_pixels));
+        // 仅收紧外框交接时需要前缓冲，分层窗口接手后无需常驻整张画布。
+        let mut pixels=Vec::new();
+        let read=self.crop.gl.as_ref().is_some_and(|gl|read_front(gl,w,h,&mut pixels));
         timings.gl_readback=start.elapsed();
         if !read {return false;}
         let overlay_start=Instant::now();
         let (l,t,r,b)=self.region;
-        if !mask_outside_rect(&mut self.crop.front_pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
+        if !mask_outside_rect(&mut pixels,w,h,RECT{left:l,top:t,right:r,bottom:b}) {
             timings.crop_overlay=overlay_start.elapsed();
             return false;
         }
@@ -1361,9 +1378,8 @@ impl Window {
             timings.crop_overlay=overlay_start.elapsed();
             return false;
         };
-        let pixels = &self.crop.front_pixels;
         let shown = matches!(self.capture_exclusion.render(targets, None, || {
-            layer.cover(hwnd, [w as usize, h as usize], pixels)
+            layer.cover(hwnd, [w as usize, h as usize], &pixels)
         }), Ok(true));
         timings.crop_overlay=overlay_start.elapsed();
         let ready=shown && {
@@ -1912,6 +1928,7 @@ impl Drop for Window {
         self.set_page_scroll_area(None,1.0);
         self.set_touch_blank_watch(false);
         if CLICK_THROUGH_HOLD.get().hwnd == self.hwnd {
+            PASSTHROUGH_WINDOW.store(0,Ordering::Release);
             CLICK_THROUGH_HOLD.set(ClickThroughHold::default());
             FG_CONTEXT.set(None);
         }

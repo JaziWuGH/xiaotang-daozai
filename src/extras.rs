@@ -709,7 +709,7 @@ impl App {
         self.alerts.retain(|a|a.messenger()!=Some(source));
         if self.notice.as_ref().is_some_and(|a|a.messenger()==Some(source)){self.notice=None;self.notification_bell_until=0.0;}
     }
-    fn mark_messenger(&mut self,source:crate::app::Messenger,pid:u32,window:isize){
+    pub fn mark_messenger(&mut self,source:crate::app::Messenger,pid:u32,window:isize){
         if let Some(index)=self.pending_messengers.iter().position(|u|u.source==source && u.pid==pid){
             if window!=0 && self.pending_messengers[index].window!=window {
                 self.pending_messengers[index].window=window;
@@ -756,7 +756,7 @@ impl App {
         if crate::messenger::Messenger::from_notification_id(&id).is_none() &&
             self.history.iter().any(|a|format!("{} · {}",a.title,a.body)==body
                 || crate::locale::is_english() && format!("{} · {}",a.display_title(),a.display_body())==body){return;}
-        if !self.notification_apps.observe(&id,&app) || !self.settings.notifications{return;}
+        if !self.notification_apps.observe(&id,client.map_or(app.as_str(),|client|client.name())) || !self.settings.notifications{return;}
         let unread=client.map(|client|unread.filter(|u|u.source==client && u.pid!=0).unwrap_or(crate::app::Unread::of(client)));
         if let Some(unread)=unread{self.mark_messenger(unread.source,unread.pid,unread.window);}
         let duration=f64::from(self.settings.notification_duration_ds)/10.0;
@@ -1508,10 +1508,17 @@ fn stepper(c:&Card,right:f32,y:f32,value:egui::DragValue<'_>,id:&str)->(i32,egui
     (delta,field)
 }
 impl App {
+    // 绘制前同步外部改动，只保存本次界面操作产生的变化。静置时复用上一次的设置。
+    fn sync_settings_snapshot(&mut self) -> bool {
+        if self.settings_snapshot.as_deref() == Some(&self.settings) {return false;}
+        self.settings_snapshot = Some(Box::new(self.settings.clone()));
+        true
+    }
+
     pub(crate) fn page_settings(&mut self,c:&Card) {
         let help=match self.settings_category{0=>crate::tr!("外观与系统", "Appearance and system"),1=>crate::tr!("调整喝水、久坐与提醒时段", "Hydration, stand-up alerts, and alert hours"),2=>crate::tr!("点击分钟数可直接输入，也可用加减微调", "Click a duration to type, or use + and −."),_=>crate::tr!("通知", "Notifications")};
         if self.settings_category!=1{c.text(44.0,44.0,help,10.5,W::Regular,theme::GRAY,H::Left);}
-        let before=format!("{:?}",self.settings);
+        self.sync_settings_snapshot();
         self.settings_editing=false;
         match self.settings_category {
             0=>{
@@ -1589,7 +1596,7 @@ impl App {
                 let status=c.fit(&self.listener_status,10.5,W::Regular,170.0);c.text(210.0,97.0,&status,10.5,W::Regular,theme::GRAY,H::Left);
             }
         }
-        if before!=format!("{:?}",self.settings){self.settings.save();}
+        if self.sync_settings_snapshot(){self.settings.save();}
     }
 }
 
@@ -2019,6 +2026,7 @@ fn release_support_images(ctx: &egui::Context) {
     release_support_image(ctx, SUPPORT_RECENT);
     release_support_image(ctx, SUPPORT_WALL);
 }
+
 pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,controls:impl FnOnce(&mut egui::Ui)->egui::Response)->egui::Response{
     ui.horizontal(|ui|{
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
@@ -2298,6 +2306,7 @@ pub(crate) fn settings_search_items(tab: usize) -> &'static [(Target, SettingsTe
             (Target::CaptureExclusion, ("在截图和录屏中隐藏岛仔", "Hide Daozai from Screen Capture"),
                 ("截图隐藏|录屏隐藏|隐藏截图|隐藏录屏", "Hide from screenshots|Hide from screen recording")),
             (Target::ExpandSpeed, ("展开速度", "Expansion speed"), ("点击展开|悬停展开|细线呼出范围", "Click to expand|Hover|Strip hover area")),
+            (Target::HoverSwitchPages, ("悬停切换页面", "Switch pages on hover"), ("鼠标悬浮|插件切换|悬浮切换", "Mouse hover|Page shortcuts|Plugin navigation")),
             (Target::AutoAvoid, ("自动避让", "Auto-avoid apps"), ("避让应用", "Auto avoid|Auto-avoid")),
         ],
         1 => &[
@@ -3302,6 +3311,16 @@ impl App {
         egui::ViewportId::from_hash_of("daozai-settings")
     }
 
+    fn close_settings_layout(&mut self,ctx:&egui::Context) {
+        if !self.open {self.settings_snapshot = None;}
+        if !self.window_layout().close() {return;}
+        release_support_images(ctx);
+        #[cfg(feature="sdk-js")]
+        crate::sdk_spike::local::release_settings_covers(ctx);
+        #[cfg(all(windows,feature="sdk-js"))]
+        self.plugins.release_market_images();
+    }
+
     pub fn settings_ui(&mut self,ctx:&egui::Context,autostart:impl Into<crate::model::AutostartState>){
         let autostart=autostart.into();
         // 设置弹窗独立于页面的灰显区域。模块关掉后撤下弹窗，避免继续操作。
@@ -3315,7 +3334,7 @@ impl App {
             self.settings_search.clear();
             self.settings_search_selection = None;
             self.settings_search_focus = None;
-            if self.window_layout().close(){release_support_images(ctx);}
+            self.close_settings_layout(ctx);
             release_support_codes(ctx);
             self.music_picker.open=false;
             self.weather_source.close();
@@ -3348,7 +3367,7 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
             if ctx.input(|i|i.viewport().close_requested()){self.settings_open=false;self.settings_search_focus=None;self.quota_close_connection();self.calendar.form.dismiss_add_dialog();self.close_task_calendar_form();}
-            let before=format!("{:?}",self.settings);
+            self.sync_settings_snapshot();
             #[cfg(all(windows, feature="sdk-js"))]
             ctx.request_repaint_after(self.plugins.poll_market_listings());
             #[cfg(feature="sdk-js")]
@@ -4038,6 +4057,12 @@ impl App {
                                 });
                                 settings_hint(ui, crate::tr!("快速档无需悬停等待，收成细线时也生效。", "Fast opens without a hover delay, even when collapsed to a strip."));
                             });
+                        });
+                        settings_card(ui, |ui| {
+                            settings_search_focus::row(ui, Target::HoverSwitchPages, |ui| setting_row(ui,
+                                crate::tr!("悬停切换页面", "Switch pages on hover"),
+                                crate::tr!("在常驻功能或快捷入口上停留约 200 毫秒即可切页。开启点击展开后，收起时仍需点击。", "Hover over a pinned item or shortcut for 200 ms to switch pages. Click-to-open still requires a click when collapsed."),
+                                &mut self.settings.hover_switch_pages));
                         });
                         self.avoidance.settings(ui,&mut self.settings);
                         #[cfg(windows)]
@@ -4908,10 +4933,10 @@ impl App {
                 self.music_picker.dialog_for(ctx,&mut self.settings,Some(&mut self.music_launcher));
             } else { self.music_picker.open=false; }
             self.avoidance.dialog(ctx,&mut self.settings);
-            if before!=format!("{:?}",self.settings){self.settings.save();}
+            if self.sync_settings_snapshot(){self.settings.save();}
             ctx.set_style(original_style);
         });
-        if !self.settings_open && self.window_layout().close(){release_support_images(ctx);}
+        if !self.settings_open {self.close_settings_layout(ctx);}
         if self.settings_open&&self.module_on(crate::app::WEATHER_PAGE) {self.weather_tutorial_ui(ctx);}
         else {self.weather_source.close();}
     }

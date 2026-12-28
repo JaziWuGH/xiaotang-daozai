@@ -32,6 +32,7 @@ pub mod anim;
 pub mod players;
 pub mod oled_shift;
 pub mod app;
+mod hover_navigation;
 #[cfg(windows)]
 pub mod mcp;
 pub mod messenger;

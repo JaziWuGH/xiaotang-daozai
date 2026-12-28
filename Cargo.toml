@@ -1,6 +1,6 @@
 [package]
 name = "daozai"
-version = "0.6.80"
+version = "0.6.81"
 edition = "2021"
 license = "MIT"
 description = "岛仔：Windows 顶部的桌面伙伴与信息岛"
@@ -54,7 +54,7 @@ eframe = { version = "0.31", default-features = false, features = ["glow", "wgpu
 egui_extras = { version = "0.31", default-features = false, features = ["svg", "image"] }
 svgtypes = "0.13"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 base64 = "0.22"
 digest_auth = "0.3.1"
@@ -151,6 +151,10 @@ keyring = { version = "3", features = ["windows-native"] }
 [target.'cfg(windows)'.dev-dependencies]
 egui-wgpu = { version = "0.31", default-features = false, features = ["surface-test"] }
 pollster = "0.4"
+
+# 未优化的 MSVC 代码会让普通嵌套回调耗尽 128 KiB 脚本栈。
+[profile.dev.package.rquickjs-sys]
+opt-level = 3
 
 [profile.release]
 opt-level = 3

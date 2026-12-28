@@ -77,7 +77,7 @@ mod storage_backup;
 mod wireless_match;
 #[path = "local_ui.rs"]
 mod ui;
-pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, sidebar_plugin_tag, SettingsNavigation};
+pub(crate) use ui::{plugin_setting_switch_row, plugin_tag, release_settings_covers, sidebar_plugin_tag, SettingsNavigation};
 use super::{fail, Result};
 use crate::plugin_status::{PluginStatus, StatusHealth, StatusLayout};
 use crate::plugin_canvas::Canvas;
@@ -311,7 +311,7 @@ struct Package {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     data: PackageData,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    canvas_images: canvas_images::CanvasImages,
+    canvas_images: Arc<canvas_images::CanvasImages>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     font_assets: font_assets::Bundle,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1117,7 +1117,7 @@ impl Package {
             package.font_assets = font_assets::read_local(entry, &base, package.font_base_size()?)?;
         }
         if package.manifest.supports_canvas_images() {
-            package.canvas_images = canvas_images::read(&base)?;
+            package.canvas_images = Arc::new(canvas_images::read(&base)?);
         }
         Ok(package)
     }
@@ -1131,7 +1131,7 @@ impl Package {
             manifest,
             cover: Some(cover),
             data: BTreeMap::new(),
-            canvas_images: BTreeMap::new(),
+            canvas_images: Arc::default(),
             font_assets: BTreeMap::new(),
             pet_body_images: BTreeMap::new(),
             page_shortcut_colors: OnceLock::new(),
@@ -1458,6 +1458,9 @@ impl Package {
         logs: &mut Vec<String>,
     ) -> Result<(Output, String)> {
         let mut input = json!({"settings":values,"storage":storage,"today":today});
+        if self.manifest.has_capability("action") && self.manifest.is_status_page() {
+            input["multiline_max_chars"] = json!(crate::plugin_status::MULTILINE_MAX_CHARS);
+        }
         if self.manifest.has_capability("notice") && self.manifest.is_status_page() {
             input["supports_notice_open_page"] = Value::Bool(true);
         }
@@ -1665,9 +1668,10 @@ impl Package {
         if output.pinned.as_ref().is_some_and(|pinned| !has(Surface::IslandPinned) || !pinned.valid()) {
             return Err(fail("常驻位需要声明 island.pinned 并返回符合格式的 pinned"));
         }
-        if let Some(pinned) = &output.pinned {
+        if let Some(pinned) = &mut output.pinned {
             pinned.validate_canvas(self)?;
             pinned.validate_primary(self, output.status.as_ref())?;
+            pinned.expires_at = output.status.as_ref().and_then(|status| status.expires_at);
         }
         if !ready {
             output.status = None;
@@ -2640,7 +2644,7 @@ impl LocalPlugins {
             self.source_settings_pending.retain(|id| !belongs(id));
             self.device_use.retain(|id| !belongs(id));
         }
-        self.pinned.retain_outputs(|id| !belongs(id));
+        self.pinned.retain_outputs(|id, _| !belongs(id));
         for (id, job) in &self.jobs {
             if belongs(id) {
                 job.cancelled.store(true, Ordering::Release);

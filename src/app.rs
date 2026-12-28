@@ -17,6 +17,7 @@ mod christmas_ui;
 use crate::paint::{self, Card, H};
 use crate::resident_date::ResidentDay;
 use crate::shape;
+use crate::hover_navigation::{HoverNavigation, HoverTarget};
 use crate::smtc::{NowPlaying, Transport};
 use crate::theme::{self, size, W};
 use eframe::egui::{self, Color32, Pos2, Rect, Vec2};
@@ -1027,6 +1028,8 @@ pub struct App {
     #[cfg(feature="sdk-js")]
     pub(crate) pinned_entry_rects: Vec<(model::Dock, Rect)>,
     pub(crate) lyric_control_rects: Vec<(model::Dock, Rect)>,
+    pub(crate) hover_page_rects: Vec<(model::Dock, bool, Rect, HoverTarget)>,
+    hover_navigation: HoverNavigation,
     #[cfg(feature="sdk-js")]
     pinned_return_page: Option<usize>,
     #[cfg(feature="sdk-js")]
@@ -1039,6 +1042,7 @@ pub struct App {
     strip_width: f32,
     pub opts: Options,
     pub settings: model::Settings,
+    pub(crate) settings_snapshot: Option<Box<model::Settings>>,
     /// 由主程序应用原生截图保护后再保存。
     pub capture_exclusion_request: Option<bool>,
     /// 截图和录屏隐藏未能生效时，在设置中显示原因。
@@ -1288,6 +1292,7 @@ pub struct App {
     notice_width: Spring,
     notice_details: bool,
     pub pending_messengers:Vec<Unread>,
+    pub qq_order:Vec<Unread>,
     #[cfg(windows)]
     pub(crate) plugin_notice_ui: crate::plugin_notice_ui::NoticeUi,
     #[cfg(windows)]
@@ -1420,6 +1425,8 @@ impl App {
             #[cfg(feature="sdk-js")]
             pinned_entry_rects: Vec::new(),
             lyric_control_rects: Vec::new(),
+            hover_page_rects: Vec::new(),
+            hover_navigation: HoverNavigation::default(),
             #[cfg(feature="sdk-js")]
             pinned_return_page: None,
             #[cfg(feature="sdk-js")]
@@ -1432,6 +1439,7 @@ impl App {
             opts,
             render_compat_running: settings.render_compat,
             settings,
+            settings_snapshot: None,
             capture_exclusion_request: None,
             capture_exclusion_error: None,
             #[cfg(all(windows, feature = "sdk-material"))]
@@ -1582,7 +1590,7 @@ impl App {
             island_hotkey_error: false,
             forced_open_until:0.0, hover_hold_until:0.0, settings_open:false, settings_window:std::sync::Arc::new(std::sync::Mutex::new(crate::settings_window::State::load())), displays:Vec::new(), taskbar_slot:None, taskbar_drop:None, taskbar_lane:None, taskbar_lift:Spring::new(0.0,CLOSE.0,1.0), browser_at_top:false, browser_minimal_active:false, follow:Default::default(), cursor_display:None, glass_tint:0.0, fluid:Default::default(), fluid_origin:Pos2::ZERO, fluid_art:None, fluid_title:String::new(), screen:None, horizontal_width:WIN_W, settings_focus_requested:false, settings_tab:0, settings_category:0, messenger_statuses:Default::default(), notification_apps:model::NotificationApps::load(), subpage:None, task_dialog:None,
             listener_status: crate::tr!("尚未连接", "Not connected").into(),
-            notification_bell_until: 0.0, notification_bell_at: -10.0, message_light: Default::default(), notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
+            notification_bell_until: 0.0, notification_bell_at: -10.0, message_light: Default::default(), notice: None, hud_notice: None, hud_alpha: 0.0, notice_width:Spring::new(0.0,CLOSE.0,CLOSE.1), notice_details:false, pending_messengers:Vec::new(), qq_order:Vec::new(), messenger_scroll:0.0, alerts: Default::default(), history: Default::default(), pending: vec![],
             #[cfg(windows)]
             plugin_notice_ui: Default::default(),
             #[cfg(windows)]
@@ -2268,18 +2276,25 @@ impl App {
     /// v0.5.4：把系统音量与蓝牙设备状态同步进界面；只在连接/断开时提示一次。
     fn sync_device(&mut self, env: &Env) {
         if !(self.open&&self.page==BLUETOOTH_PAGE) {self.wireless_enter_at=None;}
-        let mut devices=env.bt.clone();
-        if self.module_on(BLUETOOTH_PAGE) {
-            devices.extend(env.receivers.iter().cloned());
+        let wireless=self.module_on(BLUETOOTH_PAGE);
+        let receivers=if wireless {env.receivers.as_slice()}else{&[]};
+        let native=env.bt.iter().chain(receivers);
+        #[cfg(all(windows,feature="sdk-js"))]
+        let plugins=wireless&&self.plugins.wireless_sources().next().is_some();
+        #[cfg(not(all(windows,feature="sdk-js")))]
+        let plugins=false;
+        // 插件读数按时间合并。纯系统列表只在扫描结果变化时重建，过期仍在绘制时判断。
+        if plugins||self.wireless_devices.iter().ne(native.clone()) {
+            let mut devices:Vec<_>=native.cloned().collect();
             #[cfg(all(windows,feature="sdk-js"))]
-            if self.plugins.wireless_sources().next().is_some() {
+            if plugins {
                 let now=std::time::Instant::now();
                 let instances=self.plugins.wireless_store().usb_instances_at(now);
                 crate::bt::plugin::merge(&mut devices,self.plugins.wireless_sources(),&instances,chrono::Utc::now(),now);
             }
+            self.track_wireless_changes(&devices);
+            self.wireless_devices=devices;
         }
-        self.track_wireless_changes(&devices);
-        self.wireless_devices=devices;
         if self.wireless_focus.as_ref().is_some_and(|id|!self.wireless_devices.iter().any(|d|&d.id==id)) {
             self.wireless_focus=None;
         }
@@ -2310,6 +2325,7 @@ impl App {
             self.bt_shown = env.bt.iter().filter(|d|d.connected).cloned().collect();
             return;
         }
+        if self.bt_shown.iter().eq(env.bt.iter().filter(|d|d.connected)){return;}
         let connected: Vec<_> = env.bt.iter().filter(|d| d.connected && !self.bt_shown.iter().any(|old| old.id == d.id)).cloned().collect();
         let disconnected: Vec<_> = self.bt_shown.iter().filter(|d| !env.bt.iter().any(|new| new.connected && new.id == d.id)).cloned().collect();
         for device in &connected { self.bluetooth_alert(device, true); }
@@ -2790,6 +2806,8 @@ impl App {
         // 插件列表变化时，用原插件 ID 找回临时查看前的页码。
         let saved=self.pinned_return_page.map(remap);
         self.status_pages=pages;
+        self.hover_page_rects.clear();
+        self.hover_navigation.reset();
         self.pinned_return_page=saved.map(|page|page.filter(|&page|self.module_on(page))
             .unwrap_or_else(||self.navigation_pages().next().unwrap_or(MUSIC_PAGE)));
         if let Some(page)=current {
@@ -2856,6 +2874,50 @@ impl App {
         self.hover_lock=false;
         self.forced_open_until=0.0;
         self.expand_page();
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn pinned_has_hover_page(&self, id:&str) -> bool {
+        !self.plugins.is_pinned_component(id) && self.status_pages.iter().any(|(source,_)|source==id)
+    }
+
+    pub(crate) fn register_resident_hover_page(&mut self,c:&Card,rect:Rect,target:HoverTarget) {
+        if self.settings.hover_switch_pages && !self.open && c.live && rect.is_positive() {
+            self.hover_page_rects.push((self.dock(),false,rect,target));
+        }
+    }
+
+    /// 只执行页面导航，不调用常驻位的点击动作（复制、链接、插件动作等）。
+    fn hover_to_page(&mut self, target:HoverTarget, was_open:bool) -> bool {
+        let page=match target {
+            HoverTarget::Page(page) => page,
+            HoverTarget::Quota(id) => {
+                if !self.module_on(QUOTA_PAGE) || !self.quota.config.accounts.iter().any(|a|a.id==id && a.enabled) {return false;}
+                self.quota.hover_account=Some(id);
+                QUOTA_PAGE
+            },
+            HoverTarget::Wireless(id) => {
+                if !self.module_on(BLUETOOTH_PAGE) || !self.wireless_devices.iter().any(|device|device.id==id) {return false;}
+                self.wireless_focus=Some(id);
+                BLUETOOTH_PAGE
+            },
+            #[cfg(feature="sdk-js")]
+            HoverTarget::Plugin(id) => {
+                if self.plugins.is_pinned_component(&id) {return false;}
+                let Some(index)=self.status_pages.iter().position(|(source,_)|source==&id) else {return false;};
+                PAGE_NAMES.len()+index
+            },
+        };
+        if !self.module_on(page) {return false;}
+        let page=self.office_route(page);
+        self.go(page, if page>=self.page {1.0}else{-1.0});
+        if !was_open {
+            // 收起时旧页面没有可见内容，不必把旧页淡出到新展开的面板上。
+            self.page_from=self.page;
+            self.page_t0=self.t-PAGE_TURN_DURATION as f64;
+            if page==PERFORMANCE_PAGE {self.performance.view=None;}
+        }
+        true
     }
 
     fn navigate_page(&mut self,next:bool) {
@@ -3587,9 +3649,6 @@ impl App {
     // 每帧入口
     // ---------------------------------------------------------------
     pub fn frame(&mut self, ui: &mut egui::Ui, win: Rect, env: &Env) -> FrameOut {
-        // 这一帧的工作副本：全屏隐藏时若触摸手势把岛仔唤出，本帧剩余逻辑按“未隐藏”继续渲染。
-        let mut env_storage = env.clone();
-        let env = &mut env_storage;
         let ctx = ui.ctx().clone();
         #[cfg(feature="sdk-js")]
         {
@@ -3611,7 +3670,10 @@ impl App {
         self.touch_frame(&ctx,env);
         // 时间区域命中区每帧由顶部常驻栏重新写入；先清掉上一帧的值，避免提醒条或全屏隐藏时残留。
         self.last_time_rect=Rect::NOTHING;
-        if env.fullscreen_hidden && self.touch_revealed() { env.fullscreen_hidden=false; }
+        // 仅在触摸唤出全屏隐藏的岛时覆盖本帧状态，普通重绘直接借用媒体和设备快照。
+        let revealed=(env.fullscreen_hidden && self.touch_revealed())
+            .then(||Env{fullscreen_hidden:false,..env.clone()});
+        let env=revealed.as_ref().unwrap_or(env);
         #[cfg(windows)]
         if let Some(error) = crate::settings_window::HiddenIconsEntry::Island.take_failure(&ctx) {
             use crate::wechat::HiddenIconsError;
@@ -3741,10 +3803,9 @@ impl App {
         }
         if let Some(extra)=self.weather_pill_extra(&ctx){ layout.widen(bar::WEATHER,extra); }
         if resident_day.is_none() && !self.settings.show_clock {layout.hide_clock();}
-        let wireless=self.wireless_resident();
         // 选中的无线设备参与透明窗口宽度计算。
         let wireless_w=self.wireless_bar_width();
-        if !wireless.is_empty(){
+        if wireless_w>0.0 {
             layout.append_bluetooth(wireless_w);
             let needed=(layout.width+32.0+self.unread_stack_len(true))
                 .min(self.screen.map_or(f32::INFINITY,|screen|screen.width().max(1.0)));
@@ -3895,10 +3956,15 @@ impl App {
         let over_bridge=self.taskbar_bridge(win,self.last_island).zip(env.cursor).is_some_and(|(r,c)|r.contains(c));
         // 触摸屏的手指不一定会带动 GetCursorPos。接触点落在岛上时，跟光标一样算「在里面」。
         let (touch_samples, touch_lifted) = self.ingest_touch(&ctx);
-        let inside = !env.fullscreen_hidden && (env.cursor.is_some_and(|c| hit.contains(c) || over_bridge || previous_menu.is_some_and(|r|r.contains(c)))
+        let inside = !env.fullscreen_hidden && !env.screen_locked && (env.cursor.is_some_and(|c| hit.contains(c) || over_bridge || previous_menu.is_some_and(|r|r.contains(c)))
             || self.touch_primary.as_ref().is_some_and(|(_, pos)| hit.contains(*pos))
             || touch_samples.iter().any(|(pos, _)| hit.contains(*pos)));
         let can_keep_hover = !env.fullscreen_hidden && !env.screen_locked && self.position_drag.is_none();
+        // 翻页和列表滚动会消耗滚轮增量，必须在处理它们之前记录手动输入。
+        let hover_enabled=self.settings.hover_switch_pages && can_keep_hover;
+        let manual=hover_enabled && (env.office_hotkey_pressed || env.island_hotkey_pressed ||
+            ctx.input(|i|i.pointer.any_down() || i.pointer.any_released() || i.raw_scroll_delta!=Vec2::ZERO
+                || i.events.iter().any(|e|matches!(e,egui::Event::Key{pressed:true,..}))));
         // 以静止细线为准，避免收起动画和悬停形变把感应区撑到标签栏以外。
         let strip_hover_area = (can_keep_hover && strip && (self.settings.wide_minimal_hover || self.settings.expand_on_click))
             .then(|| {
@@ -4130,6 +4196,37 @@ impl App {
         #[cfg(feature="sdk-js")]
         self.pinned_entry_rects.clear();
         let was_open = self.open;
+        // 上一帧实际绘制出的导航热区；收起时必须先选页再展开，避免旧页面闪现。
+        let hover_target=if hover_enabled
+            && (was_open || !self.settings.expand_on_click) && !self.follow.minimal()
+            && !self.hover_lock && !self.touch_hover_guard && self.t>=self.touch_recent_until
+            && !editing && !sorting_shelf && !self.drag_hot && !plugin_drop_hovered
+            && !island_prompt_pending && !plugin_notice_detail && !volume_dragging && !time_dragging
+            && self.notice.is_none()
+            && !env.office_hotkey_pressed && !env.island_hotkey_pressed
+        {
+            env.cursor.and_then(|cursor|self.hover_page_rects.iter()
+                .rposition(|(edge,open,rect,_)|*edge==dock && *open==was_open && rect.contains(cursor))
+                .map(|index|(self.hover_page_rects.swap_remove(index).3,[cursor.x,cursor.y])))
+        } else {None};
+        self.hover_page_rects.clear();
+        // 手动操作后等鼠标真正移开，避免底栏动画把页面切回去。
+        let position=env.cursor.map(|p|[p.x,p.y]);
+        let pressed_target=manual && hover_target.is_some();
+        let (hover_ready,hover_wait)=if !hover_enabled {
+            self.hover_navigation.reset();
+            (None,None)
+        } else if manual {
+            self.hover_navigation.manual_input(position);
+            (None,None)
+        } else {
+            self.hover_navigation.observe_position(position);
+            self.hover_navigation.update(hover_target,self.t)
+        };
+        if let Some(wait)=hover_wait {ctx.request_repaint_after(Duration::from_secs_f64(wait));}
+        let hover_opened=hover_ready.is_some_and(|target|self.hover_to_page(target,was_open));
+        // 有明确的常驻功能目标时，在停留时间到达前不展开旧页面。
+        let page_hover=hover_opened || page_hover && (was_open || !pressed_target && hover_wait.is_none());
         let mut hotkey_closed = false;
         if env.office_hotkey_pressed && self.office_on() && can_keep_hover && !island_prompt_pending && !plugin_notice_detail {self.office_quick();}
         if env.island_hotkey_pressed && can_keep_hover && !self.is_editing() && !island_prompt_pending {
@@ -4196,8 +4293,11 @@ impl App {
         let alpha=self.follow.alpha(env.t);
         if alpha<1.0 {ui.multiply_opacity(alpha);}
         let want = want && !hotkey_closed && !self.follow.minimal();
-        let hover_delay=self.settings.expand_speed.hover_delay(self.effective_minimal() && !near_strip);
+        let hover_delay=if hover_opened {0.0} else {self.settings.expand_speed.hover_delay(self.effective_minimal() && !near_strip)};
         self.morph(want, hotkey_closed, hover_delay, env.t, dt, click_strip && near_strip);
+        if !hover_enabled || !self.open || self.page!=QUOTA_PAGE || self.settings_open {
+            self.quota.hover_account=None;
+        }
         #[cfg(feature="sdk-js")]
         if !self.open || env.screen_locked || env.fullscreen_hidden {
             if let Some(saved) = self.pinned_return_page.take() {
@@ -4320,8 +4420,9 @@ impl App {
         #[cfg(not(all(windows, feature = "sdk-material")))]
         let lens_material = false;
         let animated_surface = !self.glassy() && skin.has_animated_surface() && embed < 0.99
-            && !(skin.is_lens() && lens_material)
             && !minimal_pill && body.width() >= 12.0 && body.height() >= 12.0;
+        #[cfg(all(windows, feature = "sdk-material"))]
+        let animated_surface = animated_surface && !(skin.is_lens() && env.material_active);
         let surface_motion = animated_surface && !env.screen_locked && !env.fullscreen_hidden
             && bar::animations_enabled();
         let _body_slot = (!self.glassy()).then(|| self.paint_body(&body_painter, body, flare, flare_h, radius, feather));
@@ -4716,6 +4817,7 @@ impl App {
             else if surface_motion {Duration::from_millis(50)}
             else {Duration::from_secs_f64(if pet_visible{if self.pet.state==PetState::Sleeping{0.1}else{0.05}}else{1.0})};
         let repaint_after=repaint_after
+            .min(hover_wait.map_or(Duration::MAX,Duration::from_secs_f64))
             .min(canvas_repaint.unwrap_or(std::time::Duration::MAX))
             .min(pinned_repaint.unwrap_or(std::time::Duration::MAX));
         let repaint_after=if self.open && self.page==TIME_ISLAND_PAGE {
@@ -4895,6 +4997,9 @@ impl App {
     pub(crate) fn unread_tag(&self,i:usize)->Option<usize>{
         let unread=self.pending_messengers.get(i)?;let source=unread.source;
         if unread.unidentified(){return None;}
+        if source==Messenger::Qq && !self.qq_order.is_empty(){
+            return self.qq_order.iter().position(|u|u==unread).map(|i|i+1);
+        }
         let known=|u:&&Unread|u.source==source && (!source.adapter().keep_unidentified || u.pid!=0);
         let same=self.pending_messengers.iter().filter(known).count();
         (same>1).then(||self.pending_messengers[..=i].iter().filter(known).count())
@@ -5730,6 +5835,10 @@ impl App {
         let (prev_w,prev_h)=(self.w.pos,self.h.pos);
         self.w.step(dt);
         self.h.step(dt);
+        // 侧边长胶囊展开到短页面时，回弹不能越过页面底边，否则整行快捷键会被裁掉一帧。
+        if self.open && prev_h>=self.h.target && self.h.pos<self.h.target && self.side() && self.page_shortcuts_enabled() {
+            self.h.snap(self.h.target);
+        }
         if follow_width {self.page_width.pos=self.w.pos;self.page_width.vel=self.w.vel;}
         // 常驻条比展开面板还宽时（比如开了综合监测），展开是「由宽变窄」。宽高各走各的弹簧会出现又宽又高的空黑框。
         // 这时宽度不再单独弹，直接跟着高度的进度走：同一个动作里一边往下长一边收窄，收起时反过来，和短岛一样一气呵成。
@@ -6103,6 +6212,11 @@ impl App {
                         let height = display.content_height(false);
                         if c.live && c.rect(x - width / 2.0, (BAR_H - height) / 2.0, width, height).intersect(c.painter.clip_rect()).is_positive() {
                             self.visible_plugin_pins.push(index);
+                        }
+                        if self.settings.hover_switch_pages && !self.open && self.pinned_has_hover_page(&display.plugin) {
+                            if let Some(rect)=display.page_hover_rect(&c,x,15.0,width,false) {
+                                self.hover_page_rects.push((self.dock(),false,rect,HoverTarget::Plugin(display.plugin.clone())));
+                            }
                         }
                         if let Some(rect) = display.entry_rect(&c, x, 15.0, width, false) {
                             self.pinned_entry_rects.push((self.dock(),rect));
@@ -6505,6 +6619,7 @@ impl App {
         let shortcut_width = if shortcuts { shortcut_slot * pages.len() as f32 + group_gap } else { 0.0 };
         let mut x = (self.page_width.pos - dots_width - shortcut_width) / 2.0;
         let mut clicked = None;
+        let track_hover=self.settings.hover_switch_pages && c.live;
         if shortcuts {
             let row_width = dots_width + shortcut_width;
             // 只在整行已经露出时显示，避免展开过程点击穿到正文控件。
@@ -6550,6 +6665,9 @@ impl App {
                         icon.seg((center+5.0,dot_y+4.0),(center+5.0,dot_y-1.0),1.7,ink);
                     }
                 }
+                if track_hover && row.live && button.interact_rect.is_positive() {
+                    self.hover_page_rects.push((self.settings.dock,self.open,button.interact_rect,HoverTarget::Page(page)));
+                }
                 if button.clicked() { clicked = Some(page); }
                 x += shortcut_slot;
             }
@@ -6564,6 +6682,9 @@ impl App {
             let extra = gap / 2.0;
             let hr = c.hit(x - extra, dot_y - 6.0, w + gap, 12.0, ("dot", i));
             hr.clone().on_hover_text(self.navigation_page_name(i));
+            if track_hover && hr.interact_rect.is_positive() {
+                self.hover_page_rects.push((self.settings.dock,self.open,hr.interact_rect,HoverTarget::Page(i)));
+            }
             if hr.hovered() && i != self.page {
                 c.fill(x - 1.0, dot_y - dot_size / 2.0 - 1.0, w + 2.0, dot_size + 2.0, 3.0, Color32::from_white_alpha(28));
             }

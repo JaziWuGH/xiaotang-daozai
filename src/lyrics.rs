@@ -382,7 +382,7 @@ pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:
     if source.to_ascii_lowercase().contains("qqmusic") {
         let common=cache_path(track,artist,duration);
         let path=common.parent().unwrap().join("qqmusic").join(common.file_name().unwrap());
-        if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return Ok(lyrics);}
+        if let Some(lyrics)=duration_cache(&path,track,artist,duration){trace(||"本地缓存:命中".into());return Ok(lyrics);}
         if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return remembered;}
         let preferred=fetch_qqmusic("https://c.y.qq.com",track,artist,duration);
         trace(||format!("QQ音乐:{}",outcome(&preferred)));
@@ -498,28 +498,52 @@ fn fetch_online_detail(track:&str,artist:&str,duration_secs:f64,skip:Skip)->(Res
     if track.trim().is_empty() || artist.trim().is_empty(){return (Err(FetchError::IncompleteMetadata),true);}
     let path=cache_path(track,artist,duration_secs);
     // 旧版本可能缓存过罗马音版本：忽略它重新查找原文。
-    if let Some(lyrics)=read_cache(&path).filter(|lyrics|!romanized(track,lyrics)){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
+    if let Some(lyrics)=duration_cache(&path,track,artist,duration_secs){trace(||"本地缓存:命中".into());return (Ok(lyrics),false);}
     if let Some(remembered)=read_negative(&path){trace(||"近期已确认无同步歌词".into());return (remembered,false);}
     let netease=(skip!=Skip::Netease).then_some("https://music.163.com");
     let qq=(skip!=Skip::QqMusic).then_some("https://c.y.qq.com");
     let (result,failed)=fetch_with_sources_detail(netease,qq,Some("https://lrclib.net"),track,artist,duration_secs);
+    let duration_known=(3.0..=86400.0).contains(&duration_secs);
     match &result {
         // 罗马音版本照常显示，但不缓存，下次仍尝试找原文。
         Ok(lyrics) if lyrics.synced=>{if !romanized(track,lyrics){write_cache(&path,lyrics);}},
         // 每个来源都正常回应却没有同步歌词，才记为「确认没有」；有来源断网或限流时下次照常重查。
-        Ok(lyrics) if !failed=>write_negative(&path,Some(lyrics)),
-        Err(FetchError::NotFound) if !failed=>write_negative(&path,None),
+        // 曲长还没读准（0 或跳变中）时不写失败记录，免得把「查无此歌」落在错误时长的键上。
+        Ok(lyrics) if !failed && duration_known=>write_negative(&path,Some(lyrics)),
+        Err(FetchError::NotFound) if !failed && duration_known=>write_negative(&path,None),
         _=>{}
     }
     (result,failed)
 }
 
-/// 缓存键只看歌名与歌手（本定制）：系统上报的曲长会先从 0 跳到几秒再跳到真值，
-/// 把时长写进键里会让同一首歌反复失效、重查，并把「查无此歌」缓存到错的位置。
-fn cache_path(track:&str,artist:&str,_duration:f64)->std::path::PathBuf {
-    let key=format!("{}|{}",normalized(track),normalized(artist));
+/// 缓存键包含时长，但同一首歌的正缓存会按 ±3 秒内的最近时长复用（见 `duration_cache`）：
+/// 系统上报的曲长会抖动，写死进键里会让同一首歌反复失效、重查；
+/// 失败记录仍按精确时长匹配，未知时长（<3 秒）不写入，避免把「查无此歌」缓存到错的位置。
+fn cache_path(track:&str,artist:&str,duration:f64)->std::path::PathBuf {
+    crate::model::config_dir().join("lyrics").join(cache_file(&normalized(track),&normalized(artist),duration))
+}
+
+fn cache_file(track:&str,artist:&str,duration:f64)->String {
+    let key=format!("{track}|{artist}|{duration:.0}");
     let hash=key.bytes().fold(14695981039346656037u64,|h,b|(h^b as u64).wrapping_mul(1099511628211));
-    crate::model::config_dir().join("lyrics").join(format!("{hash:016x}.lrc"))
+    format!("{hash:016x}.lrc")
+}
+
+fn duration_cache(path:&std::path::Path,track:&str,artist:&str,duration:f64)->Option<Lyrics> {
+    let read=|p:&std::path::Path|read_cache(p).filter(|lyrics|!romanized(track,lyrics));
+    if let Some(exact)=read(path){return Some(exact);}
+    // 只复用同一来源的同步歌词。失败记录仍按精确时长读取，未知时长不参与匹配。
+    if !(3.0..=86400.0).contains(&duration) || artist.trim().is_empty(){return None;}
+    let (name,singer)=(normalized(track),normalized(artist));
+    let base=duration.round_ties_even();
+    let side=if duration<base {-1.0}else{1.0};
+    for step in [1.0,-1.0,2.0,-2.0,3.0,-3.0] {
+        let seconds=base+side*step;
+        if seconds<=0.0 || (seconds-duration).abs()>3.0 {continue;}
+        let candidate=path.with_file_name(cache_file(&name,&singer,seconds));
+        if let Some(lyrics)=read(&candidate){return Some(lyrics);}
+    }
+    None
 }
 
 fn valid_spans(text: &str, spans: &[TimedSpan]) -> bool {
@@ -1347,6 +1371,30 @@ mod tests {
     }
 
     #[test]
+    fn duration_jitter_reuses_only_positive_hits_in_the_same_player_cache() {
+        let root=std::env::temp_dir().join(format!("daozai-duration-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let hit=|dir:&std::path::Path,duration|dir.join(cache_path("Track","Artist",duration).file_name().unwrap());
+        for dir in [root.join("qqmusic"),root.clone()] {
+            let path=hit(&dir,120.0);
+            let lookup=|seconds|duration_cache(&hit(&dir,seconds),"Track","Artist",seconds);
+            assert!(lookup(120.0).is_none());
+            write_negative(&hit(&dir,119.0),None);
+            write_cache(&hit(&dir,123.0),&parse_lrc("[00:01.00]far"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"far");
+            assert!(read_negative(&path).is_none());
+            write_cache(&hit(&dir,122.0),&parse_lrc("[00:01.00]near"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"near");
+            assert!(lookup(117.0).is_none());
+            write_cache(&path,&parse_lrc("[00:01.00]exact"));
+            assert_eq!(lookup(120.0).unwrap().lines[0].text,"exact");
+            assert_eq!(hit(&dir,120.5),path);
+            write_cache(&hit(&dir,1.0),&parse_lrc("[00:01.00]short"));
+            assert!(lookup(0.0).is_none());
+        }
+        let _=std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn parser_keeps_fractional_colon_times_and_rejects_invalid_timing() {
         let lyrics=parse_lrc("[00:12:35]first\n[00:NaN]invalid\n[00:61.00]invalid\n[00:12:35:10]invalid");
         assert_eq!(lyrics.lines.len(),1);assert!((lyrics.lines[0].t-12.35).abs()<0.001);
@@ -1659,11 +1707,12 @@ mod tests {
         assert!(result.unwrap().synced);
     }
 
-#[test]
-    fn cache_key_ignores_unstable_smtc_duration(){
-        let stable=cache_path("北京欢迎你","华语群星",0.0);
-        assert_eq!(stable,cache_path("北京欢迎你","华语群星",8.0));
-        assert_eq!(stable,cache_path("北京欢迎你","华语群星",232.0));
+    #[test]
+    fn cache_key_tracks_duration_and_ignores_small_rounding(){
+        // 时长写进缓存键；曲长抖动由 duration_cache 在 ±3 秒内复用最近的正缓存。
+        let stable=cache_path("北京欢迎你","华语群星",232.0);
+        assert_eq!(stable,cache_path("北京欢迎你","华语群星",232.4));
+        assert_ne!(stable,cache_path("北京欢迎你","华语群星",8.0));
         assert_ne!(stable,cache_path("另一首歌","华语群星",232.0));
     }
 

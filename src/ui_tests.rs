@@ -9383,6 +9383,35 @@ fn bottom_page_shortcuts_follow_the_installed_plugin_and_saved_preference() {
 
 #[cfg(feature = "sdk-js")]
 #[test]
+fn side_page_shortcuts_stay_visible_once_revealed() {
+    use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
+    use crate::model::Dock;
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [Dock::Left,Dock::Right] {
+        let mut h=H::new();
+        install_page_shortcuts_fixture(&mut h);
+        h.app.plugins.enable(SHORTCUT_FIXTURE_ID,true).unwrap();
+        h.app.settings.dock=dock;
+        let pages=[TODO_PAGE,MUSIC_PAGE,FOCUS_PAGE];
+        h.app.settings.visible_pages=std::array::from_fn(|page|pages.contains(&page));
+        for _ in 0..64 {frame_control_draw(&mut h,None,vec![]);}
+        // 侧边有多项常驻时，竖向胶囊比展开后的音乐页高。
+        h.app.h.snap(300.0);
+        h.app.show_page(MUSIC_PAGE);
+        let id=egui::Id::new(("card",true,("page-shortcut",MUSIC_PAGE)));
+        let mut visible=false;
+        for frame in 0..100 {
+            frame_control_draw(&mut h,None,vec![]);
+            let shown=h.ctx.read_response(id).is_some();
+            assert!(!visible || shown,"{dock:?} 展开时第 {frame} 帧快捷栏消失，岛高 {} 页高 {}",h.app.h.pos,h.app.page_height.pos);
+            visible=shown;
+        }
+        assert!(visible);
+    }
+}
+
+#[cfg(feature = "sdk-js")]
+#[test]
 fn bottom_page_shortcuts_share_a_row_with_dots_on_every_dock() {
     use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
     use crate::model::Dock;
@@ -13461,6 +13490,20 @@ fn qq_expired_unidentified_notice_can_be_reopened_and_explicitly_cleared(){
 }
 
 #[test]
+fn qq_tags_follow_the_account_picker_even_when_messages_arrive_in_reverse_order(){
+    use crate::app::{Messenger,Unread};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    let a=Unread{source:Messenger::Qq,pid:100,window:11};
+    let b=Unread{source:Messenger::Qq,pid:200,window:22};
+    h.app.qq_order=vec![a,b];
+    h.app.pending_messengers=vec![b,Unread::of(Messenger::Qq),a];
+    assert_eq!((h.app.unread_tag(0),h.app.unread_tag(1),h.app.unread_tag(2)),(Some(2),None,Some(1)));
+    h.app.discard_unread(a);
+    assert_eq!(h.app.unread_tag(0),Some(2));
+}
+
+#[test]
 fn qq_unknown_reminders_are_not_numbered_as_another_known_account(){
     use crate::app::{Messenger,Unread};
     let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
@@ -14837,6 +14880,30 @@ fn quota_acceptance_relay_subscription_exhausted_week_is_visible() {
     h.app.quota.config.accounts=vec![Account{id:"relay".into(),provider:Provider::Sub2Api,alias:"工作中转".into(),source:"https://relay.example".into(),slot:None,enabled:true,pinned:false}];h.app.quota.config.selected="relay".into();h.app.quota.rows.insert("relay".into(),Ok(snapshot));h.app.show_page(6);h.hover(H::local(230.0,65.0),1.0);
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains("每周"))),"卡片必须显示已耗尽的套餐周期");
     assert!(h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="0%")),"套餐剩余额度应显示百分比");
+}
+
+#[test]
+fn sub2api_period_only_key_uses_rings_and_keeps_all_periods_in_details() {
+    use crate::quota::{Provider,Account,relay};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());let mut h=H::new();
+    let first=chrono::Local::now()+chrono::Duration::days(400);
+    let second=first+chrono::Duration::days(1);
+    let snapshot=relay::parse_sub2api(&serde_json::json!({"mode":"quota_limited","isValid":true,"rate_limits":[
+        {"window":"7d","limit":20,"used":12,"remaining":8,"reset_at":second.to_rfc3339()},
+        {"window":"1d","limit":10,"used":1,"remaining":9},
+        {"window":"5h","limit":5,"used":1,"remaining":4,"reset_at":first.to_rfc3339()}
+    ]})).unwrap();
+    h.app.quota.config.accounts=vec![Account{id:"relay".into(),provider:Provider::Sub2Api,alias:"中转站".into(),source:"https://relay.example".into(),slot:None,enabled:true,pinned:true}];
+    h.app.quota.config.selected="relay".into();h.app.quota.rows.insert("relay".into(),Ok(snapshot));
+    h.app.show_page(6);h.hover(H::local(230.0,65.0),1.0);
+    assert!(h.app.quota_balance_layout(&h.ctx).is_empty(),"周期限额不占用余额文字槽");
+    let has=|h:&H,label:&str|h.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text().contains(label)));
+    for label in ["5 小时","每周","80%","40%"] {assert!(has(&h,label),"{label}");}
+    for at in [first,second] {assert!(has(&h,&at.format("%Y/%-m/%-d").to_string()));}
+    assert!(!has(&h,"余额暂不可查询"));
+    h.click(H::local(331.0,66.0));
+    assert!(h.app.settings_open);
+    assert_eq!(h.app.quota.detail_account.as_deref(),Some("relay"));
 }
 
 #[test]
@@ -17103,4 +17170,237 @@ fn reminder_confirm_buttons_do_not_expand_island_under_touch() {
     let pill = Pos2::new(hit.left() + 8.0, hit.center().y);
     touch_tap(&mut h, 2, pill);
     assert!(h.app.open, "防误触窗口结束后，轻点岛仔仍应正常展开");
+}
+
+#[test]
+fn hover_switch_resident_page_before_opening_and_preserve_default() {
+    use crate::app::{MUSIC_PAGE,PERFORMANCE_PAGE,WEATHER_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for target in [WEATHER_PAGE,PERFORMANCE_PAGE] {
+        for enabled in [false,true] {
+            let mut h=H::new();
+            h.app.settings.hover_switch_pages=enabled;
+            h.app.set_page_visible(target,true);
+            h.app.settings.performance_bar=crate::performance::BarStyle::Pulse;
+            h.app.weather.snapshot=Some(crate::weather::Snapshot {
+                place:"测试".into(),temp:19.,at:chrono::Utc::now().timestamp(),..Default::default()
+            });
+            h.app.go(MUSIC_PAGE,1.);
+            for _ in 0..60 {h.frame(vec![]);}
+            let id=if target==WEATHER_PAGE {"weather-pill"}else{"performance-open"};
+            let pos=h.ctx.read_response(egui::Id::new(("card",true,id))).unwrap().interact_rect.center();
+            h.hover(pos,0.1);
+            assert!(!h.app.open,"悬停未满 200ms 不应展开");
+            h.hover(pos,0.15);
+            assert!(h.app.open);
+            assert_eq!(h.app.page(),if enabled {target}else{MUSIC_PAGE});
+            h.hover(Pos2::new(5.,WIN_H-5.),1.);
+            assert!(!h.app.open);
+        }
+    }
+}
+
+#[test]
+fn hover_switch_settings_roundtrip_and_click_mode() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    assert!(!h.app.settings.hover_switch_pages);
+    h.app.settings.hover_switch_pages=true;
+    h.app.settings.expand_on_click=true;
+    h.app.settings.save();
+    assert!(crate::model::Settings::load().hover_switch_pages);
+    h.app.set_page_visible(crate::app::PERFORMANCE_PAGE,true);
+    h.app.settings.performance_bar=crate::performance::BarStyle::Pulse;
+    for _ in 0..60 {h.frame(vec![]);}
+    let pos=h.ctx.read_response(egui::Id::new(("card",true,"performance-open"))).unwrap().interact_rect.center();
+    h.hover(pos,0.5);
+    assert!(!h.app.open,"点击展开模式不能被悬停绕过");
+    h.click(pos);
+    assert_eq!(h.app.debug_state(),(crate::app::PERFORMANCE_PAGE,true));
+    h.app.settings.hover_switch_pages=false;
+    h.app.settings.save();
+    assert!(!crate::model::Settings::load().hover_switch_pages);
+}
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn hover_switch_keeps_manual_navigation_until_the_pointer_moves() {
+    use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for event in [
+        egui::Event::Key{key:egui::Key::ArrowRight,physical_key:None,pressed:true,repeat:false,modifiers:Default::default()},
+        egui::Event::MouseWheel{unit:egui::MouseWheelUnit::Point,delta:Vec2::new(0.0,-100.0),modifiers:Default::default()},
+    ] {
+        let mut h=H::new();
+        install_page_shortcuts_fixture(&mut h);
+        h.app.plugins.enable(SHORTCUT_FIXTURE_ID,true).unwrap();
+        h.app.settings.visible_pages=std::array::from_fn(|p|[FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE].contains(&p));
+        h.app.settings.hover_switch_pages=true;
+        h.app.show_page(MUSIC_PAGE);
+        for _ in 0..100 {frame_control_draw(&mut h,None,vec![]);}
+        let id=egui::Id::new(("card",true,("page-shortcut",MUSIC_PAGE)));
+        let pos=h.ctx.read_response(id).unwrap().interact_rect.center();
+        frame_control_draw(&mut h,Some(pos),vec![egui::Event::PointerMoved(pos),event]);
+        let picked=h.app.page();
+        assert_ne!(picked,MUSIC_PAGE);
+        for _ in 0..90 {frame_control_draw(&mut h,Some(pos),vec![]);}
+        assert_eq!(h.app.page(),picked,"光标静止时不能覆盖手动切页");
+        let moved=h.ctx.read_response(id).unwrap().interact_rect.center()+Vec2::new(4.,0.);
+        frame_control_draw(&mut h,Some(moved),vec![egui::Event::PointerMoved(moved)]);
+        for _ in 0..36 {frame_control_draw(&mut h,Some(moved),vec![]);}
+        assert_eq!(h.app.page(),MUSIC_PAGE);
+    }
+}
+
+#[test]
+fn hover_switch_skips_locked_screen_and_disabled_wireless() {
+    use crate::{app::{MUSIC_PAGE,BLUETOOTH_PAGE},bt::Device,model::Dock};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for dock in [Dock::Top,Dock::Bottom,Dock::Left,Dock::Right] {
+        let mut h=H::new();
+        h.app.settings.dock=dock;
+        h.app.settings.hover_switch_pages=true;
+        h.app.settings.pet=false;
+        h.app.settings.notifications=false;
+        h.bt.push(Device{id:"keyboard".into(),name:"键盘".into(),battery:Some(93),..Default::default()});
+        h.app.go(MUSIC_PAGE,1.);
+        let draw=|h:&mut H,cursor| {
+            if h.app.side(){side_frame(h,cursor);}
+            else {h.cursor=cursor;h.frame(vec![]);}
+        };
+        for _ in 0..60 {draw(&mut h,None);}
+        let pos=h.app.hover_page_rects.iter().find(|(_,_,_,t)|matches!(t,
+            crate::hover_navigation::HoverTarget::Wireless(id) if id=="keyboard")).unwrap().2.center();
+        if !h.app.side() {
+            h.screen_locked=true;
+            for _ in 0..30 {draw(&mut h,Some(pos));}
+            assert_eq!(h.app.debug_state(),(MUSIC_PAGE,false));
+            h.screen_locked=false;
+            for _ in 0..60 {draw(&mut h,None);}
+        }
+        for _ in 0..42 {draw(&mut h,Some(pos));}
+        assert_eq!(h.app.debug_state(),(BLUETOOTH_PAGE,true),"{dock:?}");
+        assert_eq!(h.app.wireless_focus.as_deref(),Some("keyboard"));
+        h.app.set_page_visible(BLUETOOTH_PAGE,false);
+        for _ in 0..42 {draw(&mut h,Some(pos));}
+        assert_ne!(h.app.page(),BLUETOOTH_PAGE);
+        assert!(h.app.wireless_focus.is_none());
+    }
+}
+
+#[test]
+fn hover_switch_quota_preview_preserves_saved_account() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.quota_accounts(2);
+    h.app.quota.config.selected="preview-0".into();
+    h.app.settings.hover_switch_pages=true;
+    for _ in 0..60 {h.frame(vec![]);}
+    let pos=h.app.hover_page_rects.iter().find(|(_,_,_,t)|matches!(t,
+        crate::hover_navigation::HoverTarget::Quota(id) if id=="preview-1")).unwrap().2.center();
+    h.hover(pos,0.5);
+    assert_eq!(h.app.debug_state(),(crate::app::QUOTA_PAGE,true));
+    h.app.quota.config.save();
+    assert_eq!(crate::quota::Config::load().selected,"preview-0");
+    assert_eq!(h.app.quota.config.selected,"preview-0");
+    assert_eq!(h.app.quota.hover_account.as_deref(),Some("preview-1"));
+    h.hover(Pos2::new(5.,WIN_H-5.),1.);
+    assert!(!h.app.open);
+    assert!(h.app.quota.hover_account.is_none());
+    assert_eq!(h.app.quota.config.selected,"preview-0");
+}
+
+#[test]
+fn hover_switch_reuses_hit_regions_only_when_enabled() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    h.quota_accounts(2);
+    for _ in 0..60 {h.frame(vec![]);}
+    assert_eq!(h.app.hover_page_rects.capacity(),0);
+    h.app.settings.hover_switch_pages=true;
+    h.app.hover_page_rects.reserve(64);
+    h.frame(vec![]);
+    assert!(!h.app.hover_page_rects.is_empty());
+    assert!(h.app.hover_page_rects.capacity()>=64);
+}
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn hover_switch_expanded_shortcuts() {
+    use crate::app::{FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE};
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=H::new();
+    install_page_shortcuts_fixture(&mut h);
+    h.app.plugins.enable(SHORTCUT_FIXTURE_ID,true).unwrap();
+    h.app.settings.visible_pages=std::array::from_fn(|p|[FOCUS_PAGE,MUSIC_PAGE,TODO_PAGE].contains(&p));
+    h.app.settings.hover_switch_pages=true;
+    h.app.show_page(MUSIC_PAGE);
+    for _ in 0..100 {frame_control_draw(&mut h,None,vec![]);}
+    let pos=h.ctx.read_response(egui::Id::new(("card",true,("page-shortcut",TODO_PAGE)))).unwrap().interact_rect.center();
+    for _ in 0..12 {frame_control_draw(&mut h,Some(pos),vec![egui::Event::PointerMoved(pos)]);}
+    assert_eq!(h.app.page(),MUSIC_PAGE);
+    for _ in 0..40 {frame_control_draw(&mut h,Some(pos),vec![]);}
+    assert_eq!(h.app.page(),TODO_PAGE);
+    // 页面宽度和底栏变化不能让静止的光标反复切页。
+    for _ in 0..60 {frame_control_draw(&mut h,Some(pos),vec![]);}
+    assert_eq!(h.app.page(),TODO_PAGE);
+}
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn hover_switch_plugin_pin_navigates_without_invoking_primary_view() {
+    use crate::{app::MUSIC_PAGE,model::Dock,sdk_spike::local::LocalPlugins};
+    use serde_json::json;
+    use std::{fs,time::{Duration,Instant}};
+    let _guard=ENV_LOCK.lock().unwrap_or_else(|err|err.into_inner());
+    let mut h=H::new();
+    let id="test.hover-page";
+    let profile=crate::model::config_dir();
+    let package=profile.join(id);
+    fs::create_dir_all(&package).unwrap();
+    let manifest=package.join("plugin.json");
+    fs::write(&manifest,json!({
+        "id":id,"name":"快捷待办","author":"测试","version":"1.0.0","api":1,
+        "runtime":"js","entry":"main.js","cover":"cover.png","owner":"status",
+        "capabilities":["status.page","island.pinned"],"dataVersion":1,"permissions":{},"settings":[]
+    }).to_string()).unwrap();
+    fs::write(package.join("cover.png"),include_bytes!("../spike/examples/payday/cover.png")).unwrap();
+    fs::write(package.join("main.js"),r#"
+function refresh({pinnedEntry}) {
+    return {status:{state:"idle",label:pinnedEntry?"不应悬停执行":"全部待办"},
+        pinned:{text:"待办",value:"2 项",primary:{view:"tasks",item:"today"}}};
+}"#).unwrap();
+    h.app.plugins.install(&manifest).unwrap();
+    h.app.plugins.enable(id,true).unwrap();
+    let records=profile.join("local-plugins");
+    fs::write(records.join("island-pinned.json"),json!([id]).to_string()).unwrap();
+    h.app.plugins=LocalPlugins::open(records);
+    h.app.settings.hover_switch_pages=true;
+    let frame=|h:&mut H,cursor,events| {
+        if h.app.side() {side_frame_events(h,cursor,events);}
+        else {h.cursor=cursor;h.frame(events);}
+    };
+    for dock in [Dock::Top,Dock::Bottom,Dock::Left,Dock::Right] {
+        h.app.settings.dock=dock;
+        h.app.go(MUSIC_PAGE,1.);
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !h.app.hover_page_rects.iter().any(|(edge,open,_,target)|*edge==dock && !open &&
+            matches!(target,crate::hover_navigation::HoverTarget::Plugin(plugin) if plugin==id)) {
+            frame(&mut h,None,vec![]);
+            assert!(Instant::now()<deadline,"{dock:?} 常驻插件未显示");
+            std::thread::yield_now();
+        }
+        for _ in 0..45 {frame(&mut h,None,vec![]);}
+        let entry=h.app.hover_page_rects.iter().find(|(edge,open,_,target)|*edge==dock && !open &&
+            matches!(target,crate::hover_navigation::HoverTarget::Plugin(plugin) if plugin==id)).unwrap().2;
+        let pos=entry.center();
+        for _ in 0..5 {frame(&mut h,Some(pos),vec![egui::Event::PointerMoved(pos)]);}
+        assert!(!h.app.open,"{dock:?} 短暂掠过不能展开");
+        for _ in 0..40 {frame(&mut h,Some(pos),vec![egui::Event::PointerMoved(pos)]);}
+        assert!(h.app.open && h.app.is_plugin_status_page(),"{dock:?} 悬停应打开插件页");
+        assert!(h.app.plugins.status_page(id).and_then(|(_,status,_)|status).is_some_and(|s|s.label=="全部待办"),
+            "悬停不应触发插件的快捷视图或动作");
+        for _ in 0..90 {frame(&mut h,None,vec![egui::Event::PointerGone]);}
+        assert!(!h.app.open);
+    }
 }

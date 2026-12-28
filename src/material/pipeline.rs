@@ -49,6 +49,7 @@ pub(super) struct Pipeline {
     uniform: wgpu::Buffer,
     sampler: wgpu::Sampler,
     pub(super) needs_backdrop: bool,
+    pub(super) animated_overlay: bool,
     backdrop: Option<BackdropTexture>,
 }
 
@@ -61,7 +62,8 @@ struct BackdropTexture {
 impl Pipeline {
     pub(super) fn new(state: &egui_wgpu::RenderState, shader: &str) -> Result<Self, String> {
         let source = format!("{PRELUDE}\n{shader}");
-        let (_, needs_backdrop) = validate_shader(&source)?;
+        let (module, needs_backdrop) = validate_shader(&source)?;
+        let animated_overlay = !needs_backdrop && reads_clock(&module);
         let device = &state.device;
         with_error_scopes(device, || {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -158,6 +160,7 @@ impl Pipeline {
                 uniform,
                 sampler,
                 needs_backdrop,
+                animated_overlay,
                 backdrop: None,
             }
         })
@@ -291,6 +294,18 @@ pub(crate) fn validate_plugin_shader(shader: &str) -> Result<(), String> {
     validate_shader(&format!("{PRELUDE}\n{shader}")).map(|_| ())
 }
 
+fn reads_clock(module: &wgpu::naga::Module) -> bool {
+    use wgpu::naga::Expression::{AccessIndex, GlobalVariable};
+    // 只识别材质主函数对 Frame 第五个字段 env.x（秒）的直接读取，避免静态描边持续刷新。
+    module.functions.iter().any(|(_, f)| f.name.as_deref() == Some("material") &&
+        f.expressions.iter().any(|(_, expr)| {
+            let AccessIndex { base, index: 0 } = *expr else { return false };
+            let AccessIndex { base, index: 4 } = f.expressions[base] else { return false };
+            let GlobalVariable(handle) = f.expressions[base] else { return false };
+            module.global_variables[handle].name.as_deref() == Some("frame")
+        }))
+}
+
 fn validate_shader(source: &str) -> Result<(wgpu::naga::Module, bool), String> {
     use wgpu::naga::{front::wgsl, valid};
 
@@ -378,6 +393,16 @@ mod tests {
     #[test]
     fn built_in_lens_shader_validates_with_the_material_prelude() {
         validate_shader(&format!("{PRELUDE}\n{}", super::super::GLASS_LENS_SHADER)).unwrap();
+    }
+
+    #[test]
+    fn material_clock_ignores_comments_scale_and_unused_helpers() {
+        for (value, animated) in [("frame.env.x", true), ("frame.env.z", false), ("0.5", false)] {
+            let source = format!("{PRELUDE}\n// frame.env.x\nfn unused() -> f32 {{ return frame.env.x; }}\nfn material(input: MaterialIn) -> vec4<f32> {{ return vec4<f32>({value}); }}");
+            let (module, needs_backdrop) = validate_shader(&source).unwrap();
+            assert!(!needs_backdrop);
+            assert_eq!(reads_clock(&module), animated);
+        }
     }
 
     #[test]
@@ -705,6 +730,25 @@ mod tests {
                 if open > 0.0 {
                     let middle = mean(body.left() + 80.0, body.right() - 80.0, body.top() + 60.0, body.bottom() - 60.0);
                     assert!(middle < 105, "{dock:?} 底色过亮：{middle}");
+                    if !pill && dock.is_side() {
+                        // 侧边贴边下方不应沿竖直边长出白色积雪条。
+                        let x = if dock == Dock::Left { body.left() + 1.0 } else { body.right() - 4.0 };
+                        let side_wall = mean(x, x + 3.0, body.bottom() - 36.0, body.bottom() - 16.0);
+                        assert!(side_wall < 120, "{dock:?} 侧边贴边处出现异常积雪条：{side_wall}");
+                    }
+                    // 均匀蓝底区域内，磨砂背景的相邻行均值不应出现晶格拼接跳变。
+                    let blue_x0 = (body.left().max(730.0)) as usize;
+                    let blue_x1 = (body.right() - 28.0).min(width as f32 - 1.0) as usize;
+                    let y0 = (body.top() + 26.0) as usize;
+                    let y1 = (body.bottom() - 26.0) as usize;
+                    if blue_x1 > blue_x0 + 40 && y1 > y0 + 40 {
+                        let row_mean = |y: usize| {
+                            let sum: u64 = (blue_x0..blue_x1).map(|x| u64::from(pixels[(y * width + x) * 4])).sum();
+                            sum as f32 / (blue_x1 - blue_x0) as f32
+                        };
+                        let max_row_jump = (y0..y1 - 1).map(|y| (row_mean(y + 1) - row_mean(y)).abs()).fold(0.0_f32, f32::max);
+                        assert!(max_row_jump < 3.5, "{dock:?} {pill} 背景出现横向拼接跳变：{max_row_jump:.2}");
+                    }
                 }
                 if let Some(dir) = std::env::var_os("DAOZAI_SNOW_PREVIEW") {
                     for (pixel, behind) in pixels.chunks_exact_mut(4).zip(plate.bgra.chunks_exact(4)) {

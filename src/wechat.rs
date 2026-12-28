@@ -14,8 +14,11 @@ pub(crate) const ADAPTER:NativeAdapter=NativeAdapter{
     paths:installed_paths,main_frame:wechat_main_frame,accounts:None,ready:|_|true,strict_window:false,
     open:|target,paths,allow_tray|open_wechat(target.unread,paths,allow_tray,None).map(|_|target),taskbar:Some(start_taskbar),
 };
+pub(crate) fn main_class(class:&str)->bool{
+    class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")
+}
 fn wechat_main_frame(class:&str,style:u32,extended:u32)->bool{
-    (class=="WeChatMainWndForPC" || class.starts_with("Qt") && class.ends_with("QWindowIcon")) && frame_style(class,style,extended)
+    main_class(class) && frame_style(class,style,extended)
 }
 fn start_taskbar(ctx:eframe::egui::Context)->Result<Box<dyn TaskbarSource>,String>{Ok(Box::new(Listener::new(ctx)?))}
 impl TaskbarSource for Listener {
@@ -39,7 +42,7 @@ unsafe fn hidden_notified_main(unread:Unread,paths:&[String])->Option<HWND>{
     use windows::Win32::Graphics::Gdi::{MonitorFromWindow,MONITOR_DEFAULTTONULL};
     let window=HWND(unread.window as *mut _);
     if unread.source!=crate::app::Messenger::Wechat || unread.pid==0 || !IsWindow(window).as_bool() || IsWindowVisible(window).as_bool()
-        || GetWindow(window,GW_OWNER).is_ok() || !matches(window,paths)
+        || GetWindowLongW(window,GWL_STYLE) as u32 & WS_CHILD.0!=0 || GetWindow(window,GW_OWNER).is_ok() || !matches(window,paths)
         || account_pid(window_pid(window),paths)!=unread.pid {return None;}
     let rect=window_rect(window);
     if rect.right-rect.left<300 || rect.bottom-rect.top<300 || MonitorFromWindow(window,MONITOR_DEFAULTTONULL).0.is_null(){return None;}
@@ -55,13 +58,17 @@ unsafe fn restore_notified_main(unread:Unread,paths:&[String])->bool{
 
 pub(crate) fn open_wechat(unread:Unread,paths:&[String],allow_tray:bool,shortcut:Option<KeyCombination>)->Result<(),OpenError>{
     unsafe{
-        if let Some(target)=visible_wechat_window(unread,paths,shortcut.is_some()){
+        let target=visible_wechat_window(unread,paths,shortcut.is_some()).or_else(||hidden_chat_host(unread,paths,allow_tray));
+        if let Some(target)=target{
             wake_step(format!("切前台 {}",describe_window(target)));
-            if IsIconic(target).as_bool(){ShowWindowAsync(target,SW_RESTORE).ok().map_err(|_|{wake_step("还原最小化窗口失败");OpenError::Failed("请从任务栏打开微信".into())})?;}
-            let requested=SetForegroundWindow(target).as_bool();
-            if (requested || IsIconic(target).as_bool()) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(400)){
-                wake_step("目标账号的主窗口已到前台");return Ok(());
-            }
+            let confirmed=if class_name(target)=="FocusWindow.Host"{
+                activate_embedded_host(target,unread,paths,allow_tray)
+            }else{
+                if IsIconic(target).as_bool(){ShowWindowAsync(target,SW_RESTORE).ok().map_err(|_|{wake_step("还原最小化窗口失败");OpenError::Failed("请从任务栏打开微信".into())})?;}
+                let requested=SetForegroundWindow(target).as_bool();
+                (requested || IsIconic(target).as_bool()) && wait_for_wechat_foreground(unread,paths,Duration::from_millis(400))
+            };
+            if confirmed{wake_step("目标账号的主窗口已到前台");return Ok(());}
             wake_step("未确认目标账号到达前台");
         }else{wake_step("没有该账号可见的微信主窗口");}
     }
@@ -700,6 +707,12 @@ unsafe extern "system" fn subclass(hwnd: HWND, message: u32, wp: WPARAM, lp: LPA
             }
             if message==state.message && matches!(wp.0, FLASH | 4 | 0x8004) {
                 let target=HWND(lp.0 as *mut _);
+                if state.source==crate::messenger::Messenger::Qq {
+                    if wp.0==FLASH && matches(target,&state.paths){
+                        crate::messenger::windows::qq_flash(window_pid(target));
+                    }
+                    return DefSubclassProc(hwnd,message,wp,lp);
+                }
                 let foreground=foreground_main_pid(state.source,&state.paths);
                 let ours=matches(target,&state.paths);
                 if ours {
