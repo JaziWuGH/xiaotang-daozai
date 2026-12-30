@@ -344,6 +344,19 @@ pub fn read_custom(track:&str, artist:&str)->Option<Lyrics> {
     read_custom_in(&custom_dir(),track,artist)
 }
 
+fn custom_stamp_in(dir:&std::path::Path,track:&str,artist:&str)->Option<(u64,u64)> {
+    let path=custom_candidate(dir,track,artist)?;
+    let meta=std::fs::metadata(path).ok()?;
+    let modified=meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos() as u64;
+    Some((modified,meta.len()))
+}
+
+/// 当前歌曲匹配到的本地歌词文件指纹（修改时间 + 大小）。
+/// 播放中编辑/替换/删除这个文件后指纹会变化，界面据此自动重新加载歌词。
+pub fn custom_stamp(track:&str, artist:&str)->Option<(u64,u64)> {
+    custom_stamp_in(&custom_dir(),track,artist)
+}
+
 fn sanitize_local_name(text:&str)->String {
     let cleaned:String=text.chars().map(|c|if c.is_control()||"<>:\"/\\|?*".contains(c){' '}else{c}).collect();
     let cleaned=cleaned.trim().trim_end_matches(['.',' ']);
@@ -1885,6 +1898,23 @@ mod tests {
         let weird_name=install_custom_in(&dir,&weird,&source).unwrap();
         assert!(!weird_name.contains('/') && weird_name.ends_with(".lrc"));
         let _=std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_lyrics_stamp_changes_when_the_file_is_edited_or_removed(){
+        let dir=std::env::temp_dir().join(format!("daozai-custom-stamp-{}-{:?}",std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(custom_stamp_in(&dir,"Track","Artist").is_none(),"没有本地文件时没有指纹");
+        let path=dir.join("Track - Artist.lrc");
+        std::fs::write(&path,"[00:01.00]旧的一句").unwrap();
+        let first=custom_stamp_in(&dir,"Track","Artist").expect("放进去后应有指纹");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&path,"[00:01.00]新的一句更长一些").unwrap();
+        let second=custom_stamp_in(&dir,"Track","Artist").expect("修改后仍有指纹");
+        assert_ne!(first,second,"覆盖保存歌词后指纹必须变化，界面才会重新加载");
+        std::fs::remove_file(&path).unwrap();
+        assert!(custom_stamp_in(&dir,"Track","Artist").is_none(),"删除后指纹消失");
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

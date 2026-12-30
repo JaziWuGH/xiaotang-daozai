@@ -4381,13 +4381,16 @@ impl App {
                             settings_card(ui,|ui|{
                                 ui.horizontal_wrapped(|ui|{
                                     ui.spacing_mut().item_spacing.x=6.0;
+                                    if ui.button(crate::tr!("导入当前歌曲的歌词…", "Import Lyrics for Current Song…")).on_hover_text(crate::tr!("选择 .lrc（带时间戳）或 .txt 文件，按当前歌名与歌手保存并立即生效；同名文件会被覆盖", "Choose a .lrc (with timestamps) or .txt file, saved under the current title and artist and applied right away; an existing file is replaced")).clicked(){
+                                        self.pending.push(Cmd::ImportLyrics);
+                                    }
                                     if ui.button(crate::tr!("打开本地歌词目录", "Open Local Lyrics Folder")).on_hover_text(crate::tr!("把 LRC 文件按「歌名 - 歌手.lrc」放进这个目录，播放时会优先于在线歌词使用", "Place .lrc files named \"Title - Artist.lrc\" in this folder; they take priority over online lyrics")).clicked(){
                                         let dir=crate::lyrics::custom_dir();
                                         let _=std::fs::create_dir_all(&dir);
                                         self.pending.push(Cmd::Open(dir));
                                     }
                                 });
-                                settings_hint(ui,crate::tr!("本地歌词文件名用「歌名 - 歌手.lrc」，匹配时忽略大小写和空格；带时间戳的是同步歌词，纯文本 .txt 作为文本歌词显示。也可以在音乐页歌词缺失时点「导入本地歌词」直接选择文件。", "Name local lyric files \"Title - Artist.lrc\"; matching ignores letter case and spaces. Timestamped LRC files scroll in sync; plain .txt files show as unsynced lyrics. You can also click \"Import local lyrics\" on the Music page when lyrics are missing."));
+                                settings_hint(ui,crate::tr!("本地歌词文件名用「歌名 - 歌手.lrc」，匹配时忽略大小写和空格；带时间戳的是同步歌词，纯文本 .txt 作为文本歌词显示。播放中修改或替换歌词文件会自动重新加载，也可以在音乐页歌词缺失时点「导入本地歌词」直接选择文件。", "Name local lyric files \"Title - Artist.lrc\"; matching ignores letter case and spaces. Timestamped LRC files scroll in sync; plain .txt files show as unsynced lyrics. Editing or replacing the file during playback reloads it automatically. You can also click \"Import local lyrics\" on the Music page when lyrics are missing."));
                             });
                             settings_card(ui,|ui|{
                                 settings_search_focus::row(ui,Target::BrowserAudio,|ui|setting_row(ui,

@@ -740,6 +740,9 @@ pub(crate) struct LyricsState {
     pub lyrics: Option<lyrics::Lyrics>,
     pub rx: Option<std::sync::mpsc::Receiver<Result<(lyrics::Lyrics,bool), lyrics::FetchError>>>,
     pub native_rx: Option<std::sync::mpsc::Receiver<Option<lyrics::Lyrics>>>,
+    /// 当前歌曲匹配到的本地自定义歌词文件指纹；文件被修改/替换/删除时自动重新加载。
+    pub local_stamp: Option<(u64,u64)>,
+    pub local_check_at: f64,
 }
 
 /// v0.5.5：邮件面板与设置表单的界面状态。正文只在内存里过一次，不落盘。
@@ -7116,11 +7119,24 @@ impl App {
         } else {self.music_artwork=None;}
     }
 
+    /// 本地自定义歌词文件被修改、替换或删除后，丢弃当前歌词并重新加载。
+    fn check_local_lyrics_changed(&mut self) {
+        if self.t - self.ly.local_check_at < 0.5 { return; }
+        let stamp = lyrics::custom_stamp(&self.media.title, &self.media.artist);
+        let changed = stamp != self.ly.local_stamp;
+        let check_at = self.t;
+        if changed { self.ly = LyricsState::default(); }
+        self.ly.local_check_at = check_at;
+        self.ly.local_stamp = stamp;
+    }
+
     fn poll_lyrics(&mut self) {
         if !self.media.is_music(){self.ly=LyricsState::default();return;}
         if !self.show_lyrics && !self.settings.island_lyrics {self.ly=LyricsState::default();return;}
+        if self.media.title.is_empty(){self.ly=LyricsState::default();return;}
+        // 编辑并保存本地歌词文件后自动重载（缓存按歌曲键，不主动检查就不会重读文件）。
+        self.check_local_lyrics_changed();
         let np = &self.media;
-        if np.title.is_empty(){self.ly=LyricsState::default();return;}
         // 键含时长，但歌名+歌手相同且时长只补全/小幅抖动时不重查（SongChange::Same 沿用已有同步歌词）。
         let key = format!("{}|{}|{:.0}", np.title, np.artist, np.duration);
         let id_arrived=key==self.ly.key && !self.ly.loading && self.ly.song_id.is_none() && np.song_id.is_some()
@@ -7183,9 +7199,11 @@ impl App {
         let attempts=if retry {self.ly.attempts.saturating_add(1)}else{0};
         let manual=self.ly.manual_retry;
         let shown=cached.clone().or(keep);
+        // 本地歌词文件的指纹和检查时刻跨查询保留，否则每次查询都会把指纹清空、每帧重复重载。
+        let (local_stamp, local_check_at)=(self.ly.local_stamp, self.ly.local_check_at);
         self.ly = LyricsState { key, loading: shown.is_none() && native_only.is_none(), lyrics:shown,
             error:native_only.as_ref().map(|_|lyrics::FetchError::NotFound), song_id:np.song_id, attempts,
-            song:Some(LyricSong::of(np)), ..Default::default() };
+            song:Some(LyricSong::of(np)), local_stamp, local_check_at, ..Default::default() };
         let (source, title, artist, dur) = (np.source.clone(), np.title.clone(), np.artist.clone(), np.duration);
         let song_id=np.song_id;
         if source.to_ascii_lowercase().contains("kugou") || lyrics::is_soda(&source) {
