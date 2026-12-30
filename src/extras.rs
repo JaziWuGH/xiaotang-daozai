@@ -1139,6 +1139,17 @@ pub(crate) fn parse_due(value: &str, today: &str) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
+    fn blank_setting_label_keeps_identical_frames_comparable(){
+        let ctx=egui::Context::default();
+        let frame=ctx.run(Default::default(),|ctx|{
+            egui::CentralPanel::default().show(ctx,|ui|{
+                settings_control_row(ui,"",SETTINGS_LABEL_W,|ui|ui.label("Ctrl"));
+            });
+        });
+        assert!(frame.shapes==frame.shapes.clone(),"空白标签不应生成含 NaN 坐标的绘图指令");
+    }
+
+    #[test]
     fn island_size_drag_commits_only_on_release(){
         let ctx=egui::Context::default();let mut value=100;
         let pos=egui::pos2(30.0,30.0);let end=egui::pos2(200.0,30.0);
@@ -2032,6 +2043,8 @@ pub(crate) fn settings_control_row(ui:&mut egui::Ui,title:&str,label_width:f32,c
         // 同一张卡片里的控件左缘对齐：标签列至少 SETTINGS_LABEL_W。
         let (label_rect,_)=ui.allocate_exact_size(egui::vec2(label_width.max(SETTINGS_LABEL_W),30.0),egui::Sense::hover());
         let content=controls(ui);
+        // 无标题的续行仍占用标签列。空字形没有可用的中心坐标。
+        if title.trim().is_empty(){return content;}
         let color=ui.visuals().text_color();
         let text=ui.painter().layout_no_wrap(title.to_owned(),egui::TextStyle::Body.resolve(ui.style()),color);
         ui.painter().galley(egui::pos2(label_rect.left(),content.rect.center().y-text.mesh_bounds.center().y),text,color);
@@ -3263,6 +3276,7 @@ impl App {
             SettingsNavigation::Tab(tab) => self.select_settings_tab(tab),
             SettingsNavigation::Plugin(id) => self.open_plugin_settings(&id),
             SettingsNavigation::OpenStatus(id) => self.show_status_page(&id),
+            SettingsNavigation::Mail => self.open_mail_plugin(),
         }
     }
 
@@ -4184,7 +4198,10 @@ impl App {
                             }
                             #[cfg(all(windows,feature="sdk-js",feature="sdk-material"))]
                             {
-                                let active=self.material_active_id.as_deref().filter(|_| self.material_capture_forced);
+                                let active=self.material_active_id.as_deref();
+                                if skin.is_lens() && self.plugins.previewing_material() {
+                                    settings_hint(ui,crate::tr!("当前皮肤自带材质。请在上方切换到普通皮肤再预览。", "Switch to a skin without a built-in material to preview."));
+                                }
                                 if self.plugins.material_settings(ui,active,self.settings.render_compat) {
                                     self.settings.render_compat=true;
                                     self.settings.render_compat_reason.clear();
@@ -4933,6 +4950,17 @@ impl App {
                 self.music_picker.dialog_for(ctx,&mut self.settings,Some(&mut self.music_launcher));
             } else { self.music_picker.open=false; }
             self.avoidance.dialog(ctx,&mut self.settings);
+            #[cfg(all(windows,feature="sdk-js"))]
+            if self.plugins.appearance_trial_pending() {
+                let timing=self.ly.lyrics.as_ref().filter(|l| l.synced && !self.music_lyrics_limited()
+                    && crate::app::lyric_key_matches(&self.ly.key,&self.media))
+                    .map(|l|l.lines.iter().any(|line|!line.spans.is_empty()));
+                let player_lyrics=self.settings.lyrics_enabled;
+                if let Some(music)=self.plugins.draw_appearance_trial(ctx,&mut self.settings,timing) {
+                    self.select_settings_tab(if music {1} else {SETTINGS_TAB_APPEARANCE});
+                }
+                if self.settings.lyrics_enabled!=player_lyrics { self.show_lyrics=self.settings.lyrics_enabled; }
+            }
             if self.sync_settings_snapshot(){self.settings.save();}
             ctx.set_style(original_style);
         });

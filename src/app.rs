@@ -654,43 +654,27 @@ impl Pomo {
 const NATIVE_RETRIES:u32=12;
 const NETWORK_RETRIES:u32=10;
 
-/// 旧版本把时长拼在键尾（`title|artist|120`）。比较时忽略这一段，
-/// 让升级后的状态与录制/测试里的旧键平滑衔接。
-fn lyric_key_base(key:&str)->&str {
-    match key.rsplit_once('|') {
-        Some((head,tail)) if tail.parse::<f64>().is_ok()=>head,
-        _=>key,
-    }
-}
-fn same_lyric_key(a:&str,b:&str)->bool {a==b || lyric_key_base(a)==lyric_key_base(b)}
-
-/// 与 `format!("{title}|{artist}")` 等价，但不分配内存：界面每帧要比较好几次。
-/// 时长不参与比较：SMTC 开播初期的时长抖动不该让已经取到的歌词失效。
-fn lyric_key_matches(key:&str,media:&NowPlaying)->bool {
-    let matches=|k:&str| k.strip_prefix(media.title.as_str()).and_then(|rest|rest.strip_prefix('|')).is_some_and(|rest|rest==media.artist.as_str());
-    matches(key) || matches(lyric_key_base(key))
+/// 与 `format!("{title}|{artist}|{duration:.0}")` 等价，但不分配内存：界面每帧要比较好几次。
+pub(crate) fn lyric_key_matches(key:&str,media:&NowPlaying)->bool {
+    use std::io::Write;
+    let Some(rest)=key.strip_prefix(media.title.as_str()).and_then(|rest|rest.strip_prefix('|')) else{return false;};
+    let Some(rest)=rest.strip_prefix(media.artist.as_str()).and_then(|rest|rest.strip_prefix('|')) else{return false;};
+    let mut buffer=[0u8;32];
+    let mut cursor=std::io::Cursor::new(&mut buffer[..]);
+    if write!(cursor,"{:.0}",media.duration).is_err(){return rest==format!("{:.0}",media.duration);}
+    let written=cursor.position() as usize;
+    rest.as_bytes()==&buffer[..written]
 }
 
 #[test]
 fn lyric_key_matches_the_formatted_key_without_allocating(){
     for (title,artist,duration) in [("歌","手",120.4),("A|B","C",0.0),("歌","",239.5),("歌","手",240.5),("","",f64::NAN),("t","a",1e30)] {
         let media=NowPlaying{title:title.into(),artist:artist.into(),duration,..Default::default()};
-        let key=format!("{title}|{artist}");
+        let key=format!("{}|{}|{:.0}",title,artist,duration);
         assert!(lyric_key_matches(&key,&media),"{key}");
         assert!(!lyric_key_matches(&format!("{key}0"),&media));
         assert!(!lyric_key_matches(&format!("x{key}"),&media));
     }
-    // 同一首歌的时长从 0 跳到 8 秒再跳到真实值，歌词键必须保持不变。
-    let key="北京欢迎你|华语群星".to_owned();
-    for duration in [0.0,8.0,232.0] {
-        let song=NowPlaying{title:"北京欢迎你".into(),artist:"华语群星".into(),duration,..Default::default()};
-        assert!(lyric_key_matches(&key,&song),"时长 {duration} 秒时歌词键失效");
-    }
-    // 旧版含时长的键仍要认得，避免升级后把已有歌词判成别的歌。
-    let old=NowPlaying{title:"Track".into(),artist:"Artist".into(),duration:120.0,..Default::default()};
-    assert!(lyric_key_matches("Track|Artist|120",&old));
-    assert!(same_lyric_key("Track|Artist","Track|Artist|120"));
-    assert!(!same_lyric_key("Track|Artist","Other|Artist|120"));
 }
 
 /// 发起歌词查询时的歌曲信息，用来判断之后的变化是换歌还是信息补全。
@@ -1664,7 +1648,11 @@ impl App {
     }
 
     #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
+    pub fn material_preview_active(&self) -> bool { self.plugins.previewing_material() }
+
+    #[cfg(all(windows, feature = "sdk-js", feature = "sdk-material"))]
     pub fn deactivate_material(&mut self) -> Result<(), String> {
+        if self.plugins.cancel_material_preview() { return Ok(()); }
         self.plugins.activate_material(None, false).map_err(|error| error.to_string())
     }
 
@@ -1802,6 +1790,18 @@ impl App {
                     crate::tr!("{account} 连接失败", "Could not connect to {account}";)
                 });
             }
+        }
+    }
+
+    #[cfg(feature="sdk-js")]
+    pub(crate) fn open_mail_plugin(&mut self) {
+        if !self.module_on(MAIL_PAGE) {
+            self.open_page_settings(MAIL_PAGE);
+        } else if self.mail_accounts().is_empty() {
+            self.open_mail_settings();
+        } else {
+            self.settings_open = false;
+            self.show_page(MAIL_PAGE);
         }
     }
 
@@ -2608,6 +2608,15 @@ impl App {
         self.player_menu=Some(self.t);
     }
     pub fn close_player_menu(&mut self) {self.player_menu=None;}
+    #[cfg(all(windows,feature="sdk-js"))]
+    pub fn open_plugin_trial(&mut self){
+        self.settings_tab=crate::extras::SETTINGS_TAB_PLUGINS;
+        self.open_settings();
+    }
+    #[cfg(all(windows,feature="sdk-js"))]
+    pub fn take_plugin_trial_switch(&mut self)->bool{
+        std::mem::take(&mut self.plugins.switch_trial)
+    }
     pub fn open_settings(&mut self){
         #[cfg(feature="sdk-js")]
         if self.settings_tab != crate::extras::SETTINGS_TAB_PLUGIN_DETAIL { self.settings_plugin = None; }
@@ -2834,6 +2843,7 @@ impl App {
         }
         self.sync_status_pages();
         if let Some(index)=self.status_pages.iter().position(|(source,_)|source==id) {
+            self.settings_open=false;
             self.show_page(PAGE_NAMES.len()+index);
         }
     }
@@ -3726,7 +3736,24 @@ impl App {
         let mut cmds = Vec::new();
 
         #[cfg(all(windows, feature="sdk-js"))]
-        self.plugins.poll_selection(&ctx, !env.recording && !env.screen_locked && !env.fullscreen_hidden);
+        {
+            let safe = !env.recording && !env.screen_locked;
+            self.plugins.poll_selection(&ctx, safe && !env.fullscreen_hidden);
+            #[cfg(feature="sdk-material")]
+            if self.plugins.previewing_material() {
+                if self.plugins.poll_material_trial(self.material_active_id.as_deref(),std::time::Instant::now()) {
+                    self.settings_tab=crate::extras::SETTINGS_TAB_APPEARANCE;
+                    self.open_settings();
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+            self.plugins.topbar_layout(self.settings.island_size,self.settings.minimal);
+            if let Some(id) = self.plugins.poll_native_sources(&ctx, &self.wireless_devices,
+                safe, self.settings.notification_preview, self.settings.notifications)
+            {
+                self.open_plugin_settings(&id);
+            }
+        }
         self.tick(env, dt, elapsed);
         #[cfg(all(windows, feature="sdk-js"))]
         self.tick_codex_live(&ctx, env);
@@ -6771,6 +6798,26 @@ impl App {
             clip.min.x = clip.min.x.max(header.pos(STATUS_BODY_MARGIN, 0.0).x);
             clip.max.x = clip.max.x.min(header.pos(PW - STATUS_BODY_MARGIN, 0.0).x);
             page_card.painter.set_clip_rect(clip);
+            #[cfg(windows)]
+            if self.plugins.draw_submission(&page_card, id, block_actions || hide_sensitive) {
+                if c.live { self.plugin_form_focused=false; }
+                return;
+            }
+            if self.plugins.lyrics_preview_pending() {
+                if page_card.live {
+                    let position = self.lyric_position();
+                    let sample = self.ly.lyrics.as_ref().filter(|l| !hide_sensitive && !self.music_lyrics_limited()
+                        && l.synced && lyric_key_matches(&self.ly.key,&self.media)).and_then(|l| {
+                        let i = l.index_at(position)?;
+                        Some((l.lines.get(i)?, position, l.line_end(i, self.media.duration as f32)))
+                    });
+                    let player_lyrics=self.settings.lyrics_enabled;
+                    self.plugins.draw_lyrics_preview(&page_card,id,block_actions,sample,&mut self.settings);
+                    if self.settings.lyrics_enabled!=player_lyrics { self.show_lyrics=self.settings.lyrics_enabled; }
+                    self.plugin_form_focused=false;
+                }
+                return;
+            }
             let prompt_pending=self.plugins.island_prompt_pending();
             let interaction=self.plugins.draw_status_controls(&page_card,id,backdrop,hide_sensitive,block_actions,env.interaction_interval);
             if prompt_pending {
@@ -6934,6 +6981,14 @@ impl App {
                 shown_page.is_some_and(|(shown, _)| shown == id)
                     || pins_visible && visible_pin_slots.iter().any(|&slot| pins[slot].plugin == id)
             });
+            #[cfg(windows)]
+            if self.plugins.plugin_upgrade_prompt(
+                island_visible && !env.recording && !self.settings_open
+                    && !self.open && !self.plugins.island_prompt_pending(),
+            ) {
+                self.settings_tab = crate::extras::SETTINGS_TAB_PLUGINS;
+                self.open_settings();
+            }
             if let Some(succeeded) = self.plugins.take_pinned_action_result() {
                 self.say(if succeeded { crate::tr!("操作已完成", "Action complete") }
                     else { crate::tr!("操作失败", "Action failed") });
@@ -7064,16 +7119,11 @@ impl App {
         if !self.show_lyrics && !self.settings.island_lyrics {self.ly=LyricsState::default();return;}
         let np = &self.media;
         if np.title.is_empty(){self.ly=LyricsState::default();return;}
-        // 只认歌名与歌手：QQ 音乐等播放器开播初期时长会大幅抖动，
-        // 含时长的键会反复触发重查，并在一次失败后清空岛上的歌词。
-        let key = format!("{}|{}", np.title, np.artist);
-        let same_song=same_lyric_key(&key,&self.ly.key);
-        // 时长只用来区分同名的不同版本（现场版、伴奏）：相差超过 3 秒才算换歌，
-        // 键本身仍不含时长，抖动不会盖住已取到的歌词。
-        let song_changed=self.ly.song.as_ref().is_some_and(|song|song_change(song,np)==SongChange::Different);
-        let id_arrived=same_song && !self.ly.loading && self.ly.song_id.is_none() && np.song_id.is_some()
+        // 键含时长，但歌名+歌手相同且时长只补全/小幅抖动时不重查（SongChange::Same 沿用已有同步歌词）。
+        let key = format!("{}|{}|{:.0}", np.title, np.artist, np.duration);
+        let id_arrived=key==self.ly.key && !self.ly.loading && self.ly.song_id.is_none() && np.song_id.is_some()
             && (np.source.eq_ignore_ascii_case("bodian_pc.exe") || !self.ly.lyrics.as_ref().is_some_and(|lyrics|lyrics.synced));
-        if !same_song || song_changed {
+        if key != self.ly.key {
             let change=self.ly.song.as_ref().map_or(SongChange::Different,|song|song_change(song,np));
             let synced=self.ly.lyrics.as_ref().is_some_and(|lyrics|lyrics.synced);
             match change {
@@ -7083,13 +7133,9 @@ impl App {
                 SongChange::Different=>self.start_lyrics(key,None,false),
                 // 同一首的补全：重新查询，期间继续显示已有歌词。
                 _=>{let keep=self.ly.lyrics.take();self.start_lyrics(key,keep,false);}
-
             }
         } else if id_arrived || self.ly.retry_at.is_some_and(|at|self.t>=at) {
             self.start_lyrics(key,None,true);
-        } else if key != self.ly.key {
-            // 旧版含时长的键就地规范成「歌名|歌手」，不触发重查，进行中的请求也不受影响。
-            self.ly.key=key;
         }
         self.spawn_lyrics_job();
         if let Some(rx)=&self.ly.native_rx {
@@ -7193,8 +7239,8 @@ impl App {
     }
 
     /// 外部直接提供歌词（录制演示用）。
-    pub fn set_lyrics(&mut self, title: &str, artist: &str, _duration: f64, l: lyrics::Lyrics) {
-        self.ly = LyricsState { key: format!("{title}|{artist}"), lyrics: Some(l), ..Default::default() };
+    pub fn set_lyrics(&mut self, title: &str, artist: &str, duration: f64, l: lyrics::Lyrics) {
+        self.ly = LyricsState { key: format!("{title}|{artist}|{duration:.0}"), lyrics: Some(l), ..Default::default() };
     }
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {

@@ -304,7 +304,7 @@ impl App {
             (response,card)
         };
         let (lyrics_button,lyrics_card)=btn(74.0,26.0,"m-lyr",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Lyric);
-        lyrics_card.text(74.0,y+5.0,crate::tr!("词", "Lyrics"),14.0,W::Semibold,if !has {ic}else if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
+        lyrics_card.centered_text(74.0,y,crate::tr!("词", "Lyrics"),if crate::locale::is_english(){9.0}else{11.5},W::Semibold,if !has {ic}else if self.show_lyrics {theme::WHITE}else{theme::GRAY},H::Center);
         // 播放模式：网易云与 QQ 音乐都能从岛上点一下切到下一档；
         // QQ 音乐会短暂显示客户端、点开底栏模式菜单再复原窗口，约 1 秒。
         let mode_known=np.play_mode!=crate::smtc::PlayMode::Unknown;
@@ -318,15 +318,15 @@ impl App {
             }
         }
         let (previous,previous_card)=btn(162.0,30.0,"m-prev",has,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Prev);
-        paint::skip(&previous_card,162.0,y,-1.0,ic);
+        paint::skip(&previous_card.scaled(162.0,y,0.76),162.0,y,-1.0,ic);
         let (play,play_card)=btn(210.5,30.0,"m-play",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Play);
-        paint::play_pause(&play_card,211.0,y,if glassy {12.5}else{15.0},playing_t,ic);
+        paint::play_pause(&play_card,210.5,y,if glassy {10.8}else{12.2},playing_t,ic);
         let (next,next_card)=btn(258.0,30.0,"m-next",true,#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Next);
-        paint::skip(&next_card,258.0,y,1.0,ic);
+        paint::skip(&next_card.scaled(258.0,y,0.76),258.0,y,1.0,ic);
         // 音量：跟网易云一样，鼠标移到喇叭上就浮出竖条；点喇叭本身是静音。
         let (volume_button,volume_card)=btn(367.0,26.0,"m-volume",has&&self.music_volume_ui.is_some(),#[cfg(all(windows, feature = "sdk-material"))] ControlRole::Volume);
         let (volume,muted)=self.music_volume_ui.unwrap_or((0,false));
-        paint::speaker(&volume_card,367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
+        paint::speaker(&volume_card.scaled(367.0,y,0.76),367.0,y,muted,if self.music_volume_ui.is_some(){ic}else{theme::GRAY});
         let hint=if self.music_volume_ui.is_some(){crate::tr!("音乐应用音量 {volume}%{mute} · 点击展开 · 滚轮调节", "Music volume {volume}%{mute} · Click for controls · Scroll to adjust"; mute=if muted{crate::tr!("（已静音）", " (muted)")}else{""})}else{crate::tr!("暂无可调节的音乐音频会话", "No music session to adjust").into()};
         let volume_button=volume_button.on_hover_text(hint);
         if c.live && self.music_volume_ui.is_some() {

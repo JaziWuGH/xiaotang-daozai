@@ -3087,7 +3087,9 @@ fn launch_app_drop_keeps_the_open_plugin_page_and_updates_its_app_list() {
     h.app.plugins.install(&manifest).unwrap();
     h.app.plugins.enable(id, true).unwrap();
     h.app.settings.pet = false;
+    h.app.settings_open=true;
     h.app.show_status_page(id);
+    assert!(!h.app.settings_open,"打开状态页后收起设置窗口");
     h.hover(Pos2::new(WIN_W / 2.0, 48.0), 1.0);
     assert!(h.app.open && h.app.is_plugin_status_page());
     assert!(h.ctx.read_response(egui::Id::new(("card", true, "hold-open"))).is_some());
@@ -3517,6 +3519,34 @@ fn music_seek_bar_jumps_when_duration_is_known(){
     h.click(H::local(206.5,92.6));
     assert!(!h.cmds.iter().any(|cmd|matches!(cmd,crate::app::Cmd::Media(crate::smtc::Transport::Seek(_)))),
         "总时长未知时不应发出定位命令");
+}
+
+#[test]
+fn music_skip_icons_leave_room_inside_buttons_without_shrinking_hit_areas() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    for skin in [crate::model::Skin::Classic,crate::model::Skin::GlassDark] {
+        let mut h=H::new();
+        h.app.settings.skin=skin;
+        h.media=crate::smtc::NowPlaying{source:"QQMusic.exe".into(),title:"Track".into(),artist:"Artist".into(),playback_type:crate::smtc::MediaKind::Music,duration:120.0,volume:Some((60,false)),..Default::default()};
+        h.hover(Pos2::new(WIN_W/2.0,12.0),1.0);
+        for x in [162.0,258.0] {
+            let center=H::local(x,118.0);
+            let mut triangles=0;
+            for shape in &h.shapes {
+                if let egui::Shape::Path(p)=&shape.shape {
+                    if p.points.len()==3 && p.points.iter().all(|q|q.distance(center)<13.0) {
+                        triangles+=1;
+                        assert!(p.points.iter().all(|q|q.distance(center)<9.0),"切歌图标贴近按钮边缘");
+                    }
+                }
+            }
+            assert_eq!(triangles,2);
+        }
+        h.click(H::local(149.0,118.0));
+        h.click(H::local(271.0,118.0));
+        assert!(h.cmds.contains(&crate::app::Cmd::Media(crate::smtc::Transport::Prev)));
+        assert!(h.cmds.contains(&crate::app::Cmd::Media(crate::smtc::Transport::Next)));
+    }
 }
 
 #[test]
@@ -11524,6 +11554,26 @@ fn play_mode_labels_are_readable(){
 }
 
 #[test]
+fn tooltip_is_opaque_on_its_first_visible_frame() {
+    let ctx=egui::Context::default();
+    let mut visible=false;
+    for frame in 0..2 {
+        let input=egui::RawInput{time:Some(frame as f64/60.0),..Default::default()};
+        let _=ctx.run(input,|ctx|{
+            egui::show_tooltip_for(ctx,egui::LayerId::background(),egui::Id::new("settings"),
+                &Rect::from_min_size(Pos2::new(20.0,20.0),Vec2::splat(28.0)),|ui|{
+                    ui.label("打开设置窗口");
+                    if ui.is_visible(){
+                        visible=true;
+                        assert_eq!(ui.opacity(),1.0);
+                    }
+                });
+        });
+    }
+    assert!(visible);
+}
+
+#[test]
 fn hover_tooltips_fit_native_region_and_release_it_after_leaving(){
     let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
     for shelf in [false,true] {
@@ -11899,6 +11949,7 @@ fn avoidance_picker_add_remove_and_save() {
     let mut out=draw(&mut h,vec![]);raster.update_textures(&out.textures_delta);
     for _ in 0..40 {std::thread::sleep(std::time::Duration::from_millis(10));out=draw(&mut h,vec![]);raster.update_textures(&out.textures_delta);}
     assert!(out.shapes.iter().any(|s|matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="浏览器规则已覆盖")));
+    assert!(point(&out,"浏览本机…").y < 560.0, "未运行的应用也能从本机添加");
     if let Some(dest)=std::env::var_os("DAOZAI_AVOID_PREVIEW_DIR") {
         std::fs::create_dir_all(&dest).unwrap();raster.buf.fill([0.0,0.0,0.0,1.0]);
         raster.draw(&h.ctx.tessellate(out.shapes.clone(),out.pixels_per_point),out.pixels_per_point);
@@ -14469,6 +14520,19 @@ fn mail_view_groups_accounts_and_scopes_bulk_operations() {
     h.hover(H::local(289.0,80.0),0.1);
     assert!(h.app.mail.manage.view_account.is_none());
     assert!(text(&h,"第二账号同 UID"));
+}
+
+#[cfg(feature="sdk-js")]
+#[test]
+fn first_use_mail_view_opens_connected_inbox_or_add_account() {
+    let _g=ENV_LOCK.lock().unwrap_or_else(|e|e.into_inner());
+    let mut h=managed_mail_fixture();
+    h.app.open_settings();
+    h.app.open_mail_plugin();
+    assert!(!h.app.settings_open && h.app.open);
+    h.app.mail.accounts.clear();
+    h.app.open_mail_plugin();
+    assert!(h.app.settings_open && h.app.mail.form.open);
 }
 
 #[test]

@@ -103,8 +103,8 @@ fn filled_in_duration_keeps_synced_lyrics_without_a_new_lookup(){
     let mut media=song("QQMusic.exe","晴天","周杰伦",0.0);
     showing(&mut h,&media,"[00:01]故事的小黄花\n[00:05]从出生那年就飘着");
     media.duration=269.0;h.media=media.clone();h.frame(vec![]);
-    // 键只含歌名与歌手（时长抖动不进键），补全时长后也不能变。
-    assert_eq!(h.app.ly.key,"晴天|周杰伦");
+    // 键含时长，但补全时长属于同一首（SongChange::Same），沿用已有同步歌词、不重查。
+    assert_eq!(h.app.ly.key,"晴天|周杰伦|269");
     assert_eq!(h.app.ly.lyrics.as_ref().unwrap().lines[1].text,"从出生那年就飘着","补全时长不能清空歌词");
     assert!(!h.app.ly.loading && h.app.ly.pending.is_none(),"已有同步歌词时补全时长不再查询");
     assert_eq!(h.app.island_lyric().map(|(_,line)|line),Some("从出生那年就飘着"));
@@ -390,6 +390,12 @@ fn composable_lyrics_style_draws_timed_segments_and_independent_static_surface()
     h.frame(vec![]);
     assert!(colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80),"completed measured segment");
     assert!(colors(&h).contains(&Color32::from_rgb(0xD1,0xD5,0xDB)),"unstarted measured segment");
+    h.app.ly.lyrics.as_mut().unwrap().lines[0].spans.clear();
+    h.frame(vec![]);
+    let line_colors=colors(&h);
+    assert!(line_colors.iter().any(|c|c.b()>0xE0 && c.r()<0x80),"普通逐行歌词应显示当前句的渐变色");
+    assert!(!line_colors.contains(&Color32::from_rgb(0xD1,0xD5,0xDB)));
+    assert!(h.app.ly.lyrics.as_ref().unwrap().lines[0].spans.is_empty());
     h.app.settings.island_lyric_style=false;
     h.frame(vec![]);
     assert!(!colors(&h).iter().any(|c|c.b()>0xE0 && c.r()<0x80));
