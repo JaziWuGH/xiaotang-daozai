@@ -274,6 +274,108 @@ pub(crate) mod kugou_cache;
 
 pub fn is_soda(source:&str)->bool {source=="汽水音乐" || source.to_ascii_lowercase().contains("sodamusic")}
 
+// ================= 本地自定义歌词 =================
+/// 用户手动放入的本地歌词目录：`<配置目录>/lyrics/custom`。
+/// 文件名按 `歌名 - 歌手.lrc`（或 .txt）命名；播放时优先于播放器缓存与在线来源。
+pub fn custom_dir() -> std::path::PathBuf {
+    crate::model::config_dir().join("lyrics").join("custom")
+}
+
+/// LRC 里是否存在 `[mm:ss]` / `[mm:ss.xx]` 时间标签。
+fn lyric_file_is_timed(raw:&str)->bool {
+    raw.lines().any(|line|{
+        let Some(rest)=line.trim_start().strip_prefix('[') else{return false;};
+        let Some((tag,_))=rest.split_once(']') else{return false;};
+        parse_time(tag).is_some()
+    })
+}
+
+fn parse_custom_file(path:&std::path::Path)->Option<Lyrics> {
+    let meta=std::fs::metadata(path).ok()?;
+    if meta.len()>MAX_TEXT as u64 {return None;}
+    let bytes=std::fs::read(path).ok()?;
+    let raw=String::from_utf8_lossy(&bytes);
+    let raw=raw.trim_start_matches('\u{feff}');
+    if raw.trim().is_empty(){return None;}
+    let ext=path.extension().and_then(|e|e.to_str()).map(|e|e.to_ascii_lowercase());
+    let lyrics=if ext.as_deref()==Some("txt") || !lyric_file_is_timed(raw) {from_plain(raw)} else {parse_lrc(raw)};
+    (lyrics.lines.iter().any(|line|!line.text.trim().is_empty())).then_some(lyrics)
+}
+
+fn split_local_stem(stem:&str)->Option<(&str,&str)> {
+    for sep in [" - "," – "," — ","－","-","–","—","_"] {
+        if let Some((left,right))=stem.rsplit_once(sep) {
+            let (left,right)=(left.trim(),right.trim());
+            if !left.is_empty() && !right.is_empty() {return Some((left,right));}
+        }
+    }
+    None
+}
+
+fn custom_candidate(dir:&std::path::Path, track:&str, artist:&str)->Option<std::path::PathBuf> {
+    let track_norm=normalized(track);
+    if track_norm.is_empty(){return None;}
+    let artist_norm=normalized(artist);
+    let combined=format!("{track_norm}{artist_norm}");
+    let mut title_only=None;
+    let entries=std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let path=entry.path();
+        let ext=path.extension().and_then(|e|e.to_str()).map(|e|e.to_ascii_lowercase());
+        if !matches!(ext.as_deref(),Some("lrc"|"txt")){continue;}
+        let Some(stem)=path.file_stem().and_then(|s|s.to_str()) else{continue;};
+        let whole=normalized(stem);
+        if !artist_norm.is_empty() && whole==combined {return Some(path);}
+        if whole==track_norm { if title_only.is_none(){title_only=Some(path);} continue; }
+        if let Some((left,right))=split_local_stem(stem) {
+            if same_song(track,artist,left,right) || same_song(track,artist,right,left) {return Some(path);}
+        }
+    }
+    title_only
+}
+
+fn read_custom_in(dir:&std::path::Path, track:&str, artist:&str)->Option<Lyrics> {
+    let path=custom_candidate(dir,track,artist)?;
+    parse_custom_file(&path)
+}
+
+/// 查用户本地歌词目录。命中时优先于播放器缓存与在线查询。
+pub fn read_custom(track:&str, artist:&str)->Option<Lyrics> {
+    read_custom_in(&custom_dir(),track,artist)
+}
+
+fn sanitize_local_name(text:&str)->String {
+    let cleaned:String=text.chars().map(|c|if c.is_control()||"<>:\"/\\|?*".contains(c){' '}else{c}).collect();
+    let cleaned=cleaned.trim().trim_end_matches(['.',' ']);
+    if cleaned.is_empty() {"歌词".to_string()} else {cleaned.chars().take(80).collect::<String>().trim().to_string()}
+}
+
+fn install_custom_in(dir:&std::path::Path, media:&crate::smtc::NowPlaying, source:&std::path::Path)->Result<String,String> {
+    let bytes=std::fs::read(source).map_err(|_|crate::tr!("无法读取所选歌词文件","Could not read the selected lyrics file").to_string())?;
+    if bytes.len()>MAX_TEXT {return Err(crate::tr!("歌词文件太大（上限 1 MB）","Lyrics file is too large (1 MB max)").into());}
+    let raw=String::from_utf8(bytes).map_err(|_|crate::tr!("歌词文件需要使用 UTF-8 编码","Please use a UTF-8 encoded lyrics file").to_string())?;
+    let raw=raw.trim_start_matches('\u{feff}');
+    if raw.trim().is_empty(){return Err(crate::tr!("歌词文件是空的","The lyrics file is empty").into());}
+    let timed=lyric_file_is_timed(raw);
+    let parsed=if timed {parse_lrc(raw)} else {from_plain(raw)};
+    if parsed.lines.is_empty() || !parsed.lines.iter().any(|line|!line.text.trim().is_empty()) {
+        return Err(crate::tr!("歌词文件里没有可显示的内容","The lyrics file has no displayable lyrics").into());
+    }
+    let title=media.title.trim();
+    if title.is_empty(){return Err(crate::tr!("当前没有正在播放的歌曲","No song is currently playing").into());}
+    let artist=media.artist.trim();
+    let stem=if artist.is_empty(){sanitize_local_name(title)}else{format!("{} - {}",sanitize_local_name(title),sanitize_local_name(artist))};
+    std::fs::create_dir_all(dir).map_err(|_|crate::tr!("无法创建本地歌词目录","Could not create the local lyrics folder").to_string())?;
+    let path=dir.join(format!("{stem}.{}",if timed{"lrc"}else{"txt"}));
+    std::fs::write(&path,raw.as_bytes()).map_err(|_|crate::tr!("无法保存歌词文件","Could not save the lyrics file").to_string())?;
+    Ok(path.file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_default())
+}
+
+/// 把选中的歌词文件按当前歌曲保存到本地歌词目录，并返回保存后的文件名。
+pub fn install_custom(media:&crate::smtc::NowPlaying, source:&std::path::Path)->Result<String,String> {
+    install_custom_in(&custom_dir(),media,source)
+}
+
 /// 本地歌词缓存的「版本」：文件修改时间与大小都没变时不必再完整读取。目前只有汽水音乐的单文件缓存可靠适用。
 pub(crate) fn native_fingerprint(source:&str)->Option<(std::time::SystemTime,u64)> {
     if is_soda(source){return soda_cache::fingerprint();}
@@ -347,6 +449,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
     let _skip=SkipNegative::set(manual);
     let started=std::time::Instant::now();
     let result=(||{
+        // 用户手动放入的本地歌词最优先：网易云等来源查不到时靠它兜底。
+        if let Some(lyrics)=read_custom(track,artist){trace(||"本地自定义:命中".into());return Ok((lyrics,false));}
         if let Some(cache)=PlayerCache::for_song(source,artist,song_id){
             if let Some(lyrics)=cache.read(track,artist,duration){return Ok((lyrics,false));}
             return cached.map(Ok).unwrap_or_else(||fetch(track,artist,duration)).map(|lyrics|(lyrics,true));
@@ -376,6 +480,8 @@ pub fn fetch_for_display_with(source:&str,track:&str,artist:&str,duration:f64,so
 
 /// 原生缓存优先；未缓存的新歌仍可使用已有在线来源。
 pub fn fetch_for_source(source:&str,track:&str,artist:&str,duration:f64,song_id:Option<u64>)->Result<Lyrics,FetchError> {
+    // 用户手动放入的本地歌词最优先。
+    if let Some(lyrics)=read_custom(track,artist){trace(||"本地自定义:命中".into());return Ok(lyrics);}
     if let Some(cache)=PlayerCache::for_song(source,artist,song_id) {
         if let Some(lyrics)=cache.read(track,artist,duration){return Ok(lyrics);}
     }
@@ -1717,6 +1823,83 @@ mod tests {
         let result=fetch_from(&base,"绵绵","陈奕迅",90.0);
         worker.join().unwrap();
         assert!(result.unwrap().synced);
+    }
+
+    #[test]
+    fn local_custom_lyrics_match_title_and_artist_loosely(){
+        let dir=std::env::temp_dir().join(format!("daozai-custom-match-{}-{:?}",std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("晴天 - 周杰伦.lrc"),"[00:01.00]故事的小黄花").unwrap();
+        std::fs::write(dir.join("Track - Artist.LRC"),"[00:01.00]hello").unwrap();
+        std::fs::write(dir.join("另一首 - 周杰伦.lrc"),"[00:01.00]wrong").unwrap();
+        let hit=read_custom_in(&dir,"晴天","周杰伦").expect("完全匹配应命中");
+        assert_eq!(hit.lines[0].text,"故事的小黄花");
+        assert!(hit.synced);
+        assert!(read_custom_in(&dir," 晴天 ","周杰伦 ").is_some(),"忽略空格");
+        assert!(read_custom_in(&dir,"track","ARTIST").is_some(),"忽略大小写与扩展名大小写");
+        assert!(read_custom_in(&dir,"TRACK","artist").is_some());
+        assert!(read_custom_in(&dir,"晴天","其他歌手").is_none(),"别的歌手不能误配");
+        assert!(read_custom_in(&dir,"另一首","周杰伦").is_some());
+        assert!(read_custom_in(&dir,"不存在","周杰伦").is_none());
+        // 只有歌名（没有歌手）的文件也能作为兜底。
+        std::fs::write(dir.join("夜曲.lrc"),"[00:01.00]一群嗜血的蚂蚁").unwrap();
+        assert!(read_custom_in(&dir,"夜曲","周杰伦").is_some());
+        // 纯文本没有时间戳：按文本歌词返回，不冒充同步歌词。
+        std::fs::write(dir.join("Plain - Someone.txt"),"第一行\n第二行").unwrap();
+        let plain=read_custom_in(&dir,"Plain","Someone").expect("txt 也应命中");
+        assert!(!plain.synced && plain.lines.len()==2);
+        // .lrc 里没有时间戳也按文本歌词处理。
+        std::fs::write(dir.join("NoTime - Someone.lrc"),"只有文本\n没有时间").unwrap();
+        let notime=read_custom_in(&dir,"NoTime","Someone").unwrap();
+        assert!(!notime.synced && notime.lines.len()==2);
+        let _=std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn importing_local_lyrics_names_the_file_after_the_current_song(){
+        let root=std::env::temp_dir().join(format!("daozai-custom-import-{}-{:?}",std::process::id(),std::thread::current().id()));
+        let dir=root.join("custom");std::fs::create_dir_all(&root).unwrap();
+        let source=root.join("whatever.lrc");
+        std::fs::write(&source,"[00:01.00]第一句\n[00:05.50]第二句").unwrap();
+        let media=crate::smtc::NowPlaying{title:"晴天".into(),artist:"周杰伦".into(),source:"cloudmusic.exe".into(),..Default::default()};
+        let name=install_custom_in(&dir,&media,&source).unwrap();
+        assert_eq!(name,"晴天 - 周杰伦.lrc");
+        let saved=read_custom_in(&dir,"晴天","周杰伦").unwrap();
+        assert!(saved.synced && saved.lines.len()==2 && saved.lines[0].text=="第一句");
+        // 再导入一份同名文件会覆盖，不产生重复。
+        std::fs::write(&source,"[00:01.00]新的一句").unwrap();
+        install_custom_in(&dir,&media,&source).unwrap();
+        assert_eq!(read_custom_in(&dir,"晴天","周杰伦").unwrap().lines[0].text,"新的一句");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(),1);
+        // 纯文本导入保存为 .txt。
+        let plain=root.join("plain.txt");std::fs::write(&plain,"只有词\n第二行").unwrap();
+        let other=crate::smtc::NowPlaying{title:"无题".into(),artist:"".into(),..Default::default()};
+        assert_eq!(install_custom_in(&dir,&other,&plain).unwrap(),"无题.txt");
+        assert!(!read_custom_in(&dir,"无题","某人").unwrap().synced);
+        // 非法文件扩展名做标题字符时会被替换；空文件报错。
+        std::fs::write(&source,"").unwrap();
+        assert!(install_custom_in(&dir,&media,&source).is_err());
+        // 文件名里的非法字符不会写到奇怪路径。
+        std::fs::write(&source,"[00:01.00]x").unwrap();
+        let weird=crate::smtc::NowPlaying{title:"A/B:C?".into(),artist:"D*E".into(),..Default::default()};
+        let weird_name=install_custom_in(&dir,&weird,&source).unwrap();
+        assert!(!weird_name.contains('/') && weird_name.ends_with(".lrc"));
+        let _=std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn local_custom_lyrics_win_over_online_and_cache_lookups(){
+        let dir=std::env::temp_dir().join(format!("daozai-custom-parse-{}-{:?}",std::process::id(),std::thread::current().id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // 带 BOM、offset 标签的 LRC 按普通 LRC 解析。
+        let raw="\u{feff}[offset:500]\n[00:02.00]延后一句\n[00:02.00]";
+        let path=dir.join("Offset - Singer.lrc");std::fs::write(&path,raw).unwrap();
+        let lyrics=parse_custom_file(&path).unwrap();
+        assert!(lyrics.synced && (lyrics.lines[0].t-1.5).abs()<0.001);
+        // 超过大小上限的文件被拒绝。
+        let big=dir.join("Big - Singer.lrc");std::fs::write(&big,"x".repeat(MAX_TEXT+1)).unwrap();
+        assert!(parse_custom_file(&big).is_none());
+        let _=std::fs::remove_dir_all(&dir);
     }
 
     #[test]

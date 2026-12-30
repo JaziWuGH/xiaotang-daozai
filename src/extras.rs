@@ -4379,6 +4379,17 @@ impl App {
                                 });
                             });
                             settings_card(ui,|ui|{
+                                ui.horizontal_wrapped(|ui|{
+                                    ui.spacing_mut().item_spacing.x=6.0;
+                                    if ui.button(crate::tr!("打开本地歌词目录", "Open Local Lyrics Folder")).on_hover_text(crate::tr!("把 LRC 文件按「歌名 - 歌手.lrc」放进这个目录，播放时会优先于在线歌词使用", "Place .lrc files named \"Title - Artist.lrc\" in this folder; they take priority over online lyrics")).clicked(){
+                                        let dir=crate::lyrics::custom_dir();
+                                        let _=std::fs::create_dir_all(&dir);
+                                        self.pending.push(Cmd::Open(dir));
+                                    }
+                                });
+                                settings_hint(ui,crate::tr!("本地歌词文件名用「歌名 - 歌手.lrc」，匹配时忽略大小写和空格；带时间戳的是同步歌词，纯文本 .txt 作为文本歌词显示。也可以在音乐页歌词缺失时点「导入本地歌词」直接选择文件。", "Name local lyric files \"Title - Artist.lrc\"; matching ignores letter case and spaces. Timestamped LRC files scroll in sync; plain .txt files show as unsynced lyrics. You can also click \"Import local lyrics\" on the Music page when lyrics are missing."));
+                            });
+                            settings_card(ui,|ui|{
                                 settings_search_focus::row(ui,Target::BrowserAudio,|ui|setting_row(ui,
                                     crate::tr!("浏览器媒体","Browser media"),
                                     crate::tr!("在音乐页控制浏览器标为音乐的内容。只有标题时不查询歌词。","Control browser sessions marked as music. Titles alone are never used for lyrics."),

@@ -357,6 +357,8 @@ pub enum Cmd {
     CalendarForget,
     /// 选择 .ics 文件导入本机日程。
     CalendarImport,
+    /// 选择本地歌词文件（.lrc / .txt）保存到当前歌曲名下。
+    ImportLyrics,
     /// 立即用互联网标准时间校准走时（后台线程执行，不阻塞界面）。
     SyncTime,
     /// 重启岛仔（切换渲染方式、或托盘「重新启动」）。
@@ -7241,6 +7243,18 @@ impl App {
     /// 外部直接提供歌词（录制演示用）。
     pub fn set_lyrics(&mut self, title: &str, artist: &str, duration: f64, l: lyrics::Lyrics) {
         self.ly = LyricsState { key: format!("{title}|{artist}|{duration:.0}"), lyrics: Some(l), ..Default::default() };
+    }
+
+    /// 本地歌词导入后清掉当前歌词状态，下一帧重新取词时会优先命中本地歌词目录。
+    pub fn local_lyrics_installed(&mut self) {
+        self.ly = LyricsState::default();
+    }
+
+    /// 把选中的歌词文件保存到当前歌曲名下，并立即重新取词。
+    pub fn import_local_lyrics(&mut self, path: &std::path::Path) -> Result<String, String> {
+        let name = lyrics::install_custom(&self.media, path)?;
+        self.local_lyrics_installed();
+        Ok(name)
     }
 
     pub fn on_drop(&mut self, files: Vec<PathBuf>) {

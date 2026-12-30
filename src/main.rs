@@ -1598,6 +1598,17 @@ impl eframe::App for Shell {
                         Err(e)=>self.app.say(daozai::tr!("无法选择文件：{}", "Could not select files: {}";e.code())),
                     }
                 },
+                Cmd::ImportLyrics=>{
+                    #[cfg(windows)] match daozai::system::pick_files_for(daozai::tr!("选择本地歌词文件（.lrc / .txt）", "Choose a local lyrics file (.lrc / .txt)"),false){
+                        Ok(files)=>if let Some(path)=files.into_iter().next(){
+                            match self.app.import_local_lyrics(&path){
+                                Ok(name)=>self.app.say(daozai::tr!("已使用本地歌词：{}", "Using local lyrics: {}";name)),
+                                Err(message)=>self.app.say(message),
+                            }
+                        },
+                        Err(e)=>self.app.say(daozai::tr!("无法选择文件：{}", "Could not select files: {}";e.code())),
+                    }
+                },
                 Cmd::AddFiles=>{
                     #[cfg(windows)] match daozai::system::pick_files(){Ok(files)=>if !files.is_empty(){self.app.on_drop(files);self.app.show_page(3);},Err(e)=>self.app.say(daozai::tr!("无法选择文件：{}", "Could not select files: {}";e.code()))}
                 },

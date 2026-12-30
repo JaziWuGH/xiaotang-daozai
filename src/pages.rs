@@ -557,12 +557,23 @@ impl App {
             }
             if !lyrics.synced {col.text(246.0,39.0,crate::tr!("文本歌词", "Unsynced lyrics"),8.0,W::Regular,theme::GRAY,H::Left);}
         } else {
+            let has_error=self.ly.error.is_some();
             let status=if self.ly.loading {crate::tr!("正在查找歌词…", "Finding lyrics…")}else if let Some(error)=&self.ly.error {error.label()}else{crate::tr!("暂无歌词", "No lyrics")};
             let galley=col.painter.layout(status.into(),col.font(10.0,W::Regular),theme::GRAY,130.0*c.s);
-            col.painter.galley(col.pos(246.0,61.0-galley.size().y/(2.0*c.s)),galley,theme::GRAY);
-            if self.ly.error.is_some() {
-                col.text(246.0,87.0,crate::tr!("点击重试", "Click to retry"),9.0,W::Regular,theme::GRAY,H::Left);
-                if c.hit(243.0,28.0,136.0,74.0,"lyrics-retry").on_hover_text(crate::tr!("重新查询当前歌曲的歌词", "Look up lyrics again")).clicked(){self.ly.key.clear();self.ly.manual_retry=true;}
+            col.painter.galley(col.pos(246.0,54.0-galley.size().y/(2.0*c.s)),galley,theme::GRAY);
+            if has_error {
+                col.text(246.0,74.0,crate::tr!("点击重试", "Click to retry"),9.0,W::Regular,theme::GRAY,H::Left);
+                if c.hit(243.0,64.0,136.0,20.0,"lyrics-retry").on_hover_text(crate::tr!("重新查询当前歌曲的歌词", "Look up lyrics again")).clicked(){self.ly.key.clear();self.ly.manual_retry=true;}
+            }
+            if !self.ly.loading {
+                let import_y=if has_error {91.0} else {76.0};
+                col.text(246.0,import_y,crate::tr!("导入本地歌词", "Import local lyrics"),9.0,W::Regular,theme::BLUE,H::Left);
+                if c.hit(243.0,import_y-11.0,136.0,20.0,"lyrics-import")
+                    .on_hover_text(crate::tr!("选择一份 .lrc（带时间戳）或 .txt 文件，按当前歌名和歌手保存；播放时会优先使用", "Choose a .lrc (with timestamps) or .txt file, saved under the current title and artist; used before online lyrics"))
+                    .clicked()
+                {
+                    self.pending.push(Cmd::ImportLyrics);
+                }
             }
         }
     }
